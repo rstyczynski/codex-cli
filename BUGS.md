@@ -34,7 +34,9 @@
   incompatible local runtime state can appear only as broker stderr after a
   failed or degraded run. Record the upstream version, validate advertised
   capabilities, and reject known fatal startup diagnostics with actionable
-  remediation before accepting a broker request.
+  remediation before accepting a broker request. Version 1.1.1 recognizes the
+  known terminal model-gate response and directs the operator to update Codex
+  and restart the broker; a proactive startup guard remains open.
 
 - Interrupted test runs leak detached fake Codex brokers. The test suite starts
   `codex-cli --broker-serve` with
@@ -55,6 +57,17 @@
   not a broker socket or Terraform workflow failure.
 
 ## Resolved
+
+- Fixed in `v1.2.1`: spinner redraws could erase assistant progress on terminals
+  or delayed `tee` output. Pause redraws during messages, separate messages,
+  and disable the spinner when either output stream is redirected. In agentic
+  mode, regular messages stream to stdout and the validated final JSON goes
+  to stderr; the process retains its agentic exit status.
+
+- Fixed locally in v1.1.2: macOS Bash 3.2 could invoke the generated
+  completion handler without `COMP_CWORD` after an option and a space. The
+  handler indexed `COMP_WORDS` immediately, emitting repeated `bad array
+  subscript` errors instead of returning an empty completion result.
 
 - Fixed locally in v1.1.0: thread-targeting semantics depended on transport and
   option source. Socket `--thread` could overwrite saved state before
@@ -141,3 +154,7 @@
 - Fixed in `v1.0.3`: `--interactive` silently declined approval and user-input requests when standard input was not a terminal. It now fails before starting a turn and explains that it needs a terminal.
 - Fixed in `v1.0.1`: `hiai` selected broker mode but left agentic exit-code mode disabled, so a completed prompt returned status `0` even when its requested outcome was nonzero. `hiai` now adds `--agentic-error-code` by default.
 - Fixed in `v1.0.2`: the agentic result validator rejected code `1` with `goal_achieved: true`, even when the prompt explicitly used status `1` for a completed check's failing observed result.
+
+- Fixed locally: `--approval accept` declined MCP browser consent and returned
+  command-shaped decisions for permission grants. Both transports now map all
+  known approval families to their protocol-specific responses.

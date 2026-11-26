@@ -87,7 +87,7 @@ test("a closed stderr pipe does not erase a CLI failure status", () => {
 test("CLI version exits successfully without requiring a workspace or Codex", () => {
   const result = spawnSync(process.execPath, [cli, "--version"], { encoding: "utf8", timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "codex-cli 1.1.0\n");
+  assert.equal(result.stdout, "codex-cli 1.2.1\n");
   assert.equal(result.stderr, "");
 });
 
@@ -238,15 +238,14 @@ test("agentic error-code mode maps validated outcomes and preserves system failu
 
   let result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic achieved"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "goal complete\n");
-  assert.match(result.stderr, /codex-cli: goal complete/);
-  assert.doesNotMatch(result.stderr, /\{"goal_achieved"/);
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "goal complete");
 
   result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "--json", "agentic achieved"]);
   assert.equal(result.status, 0, result.stderr);
   const agenticEvents = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
   assert.ok(agenticEvents.length > 1, "agentic JSON mode should preserve interim protocol events");
-  assert.deepEqual(agenticEvents.at(-1), {
+  assert.deepEqual(JSON.parse(result.stderr.trim().split("\n").at(-1)), {
     goal_achieved: true,
     agentic_exit_code: 0,
     summary: "goal complete",
@@ -254,26 +253,35 @@ test("agentic error-code mode maps validated outcomes and preserves system failu
   });
   assert.equal(result.stdout.trim().split("\n").length, agenticEvents.length);
 
+  result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic achieved plain commentary"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "I am checking the tests.\n");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).agentic_exit_code, 0);
+
   result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic not achieved"]);
   assert.equal(result.status, 1, result.stderr);
-  assert.equal(result.stdout, "goal incomplete\n");
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "goal incomplete");
 
   result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic custom success one"]);
   assert.equal(result.status, 1, result.stderr);
-  assert.equal(result.stdout, "observed failing condition\n");
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "observed failing condition");
 
   result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic custom two"]);
   assert.equal(result.status, 2, result.stderr);
-  assert.equal(result.stdout, "caller outcome two\n");
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "caller outcome two");
 
   result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", "agentic custom success two"]);
   assert.equal(result.status, 2, result.stderr);
-  assert.equal(result.stdout, "caller success outcome two\n");
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "caller success outcome two");
 
   for (const prompt of ["agentic malformed", "agentic missing final", "agentic reserved thirteen"]) {
     result = invoke(workspace, ["--direct", "--new", "--agentic-error-code", prompt]);
     assert.equal(result.status, 72, `${prompt}\n${result.stderr}`);
-    assert.equal(result.stdout, "");
+    assert.equal(result.stdout, prompt === "agentic malformed" ? "not JSON\n" : "");
     assert.match(result.stderr, /invalid agentic result contract/);
   }
 
@@ -316,7 +324,11 @@ test("interim activity is visible by default and verbosity controls its detail",
   assert.match(result.stdout, /reply 1: rich items medium/);
   assert.match(result.stderr, /Reasoning:\n  Inspecting the workspace/);
   assert.match(result.stderr, /Plan:\n  1\. Inspect/);
-  assert.doesNotMatch(result.stderr, /Command |File change|MCP tool|Web search/);
+  assert.match(result.stderr, /Command started: npm test/);
+  assert.match(result.stderr, /Command completed \(exit 0, 42 ms\): npm test/);
+  assert.match(result.stderr, /File change completed: update: README\.md/);
+  assert.match(result.stderr, /MCP tool completed \(8 ms\): docs\.lookup/);
+  assert.doesNotMatch(result.stderr, /Web search|cwd:|diff for README\.md/);
   assert.doesNotMatch(result.stderr, /Detailed reasoning trace|all tests passed|"query": "protocol"/);
 
   result = invoke(workspace, ["--direct", "--new", "--verbosity", "high", "rich items high"]);

@@ -25,6 +25,8 @@ Options:
   --socket PATH       Unix socket or Windows named pipe exposed by the Codex app-server
   --direct            Run a direct Codex app-server connection over standard I/O
   --broker [ACTION]   Use broker mode, or run start, status, stop, or threads
+  --threads-scope SCOPE
+                      Thread-list scope: all (default), workspace, or session (with --broker threads)
   --broker-socket PATH
                       Broker socket (default: workspace socket or Windows named pipe)
   --prompt TEXT        Prompt text (alternative to positional PROMPT)
@@ -48,6 +50,11 @@ Options:
   --cwd PATH           Workspace to use for this turn (broker default: Git root, or home outside Git)
   --timeout SECONDS    Maximum time to wait for turn completion (default: 120)
   --approval MODE      Approval policy: decline (default), accept, or accept-for-session
+  --approval-command MODE      Command execution policy (default: inherit)
+  --approval-file MODE         File change policy (default: inherit)
+  --approval-permissions MODE  Additional permissions policy (default: inherit)
+  --approval-mcp MODE          MCP/browser consent policy (default: inherit)
+                              Category modes: inherit, decline, accept, accept-for-session
   --approval-log PATH  Append approval requests and decisions to a TOML audit log
   --experimental-api   Enable experimental app-server fields and methods
   --bash_completion    Print Bash completion code for sourcing
@@ -55,12 +62,12 @@ Options:
   --repl                Keep a direct thread open for additional terminal turns
   --interrupt-pending   Interrupt active turns in the selected thread before starting
   --verbosity LEVEL     Human output: low (default), medium, or high
-  --progress            Show an event-driven spinner while waiting for visible output on a terminal (default: enabled)
+  --progress            Show an animated waiting spinner on a terminal (default: enabled)
   --interim [BOOLEAN]   Show interim Codex activity while a turn runs (default: enabled)
   --debug               Log app-server requests, events, and turn status to standard error
   --diagnostics         Include retained broker stderr with broker failures
-  --agentic-error-code  Map Codex's validated final result to process exit status 0-15
-  --json               Emit raw JSON events and, when requested, the validated agentic result
+  --agentic-error-code  Map the final result to exit status 0-15; write its JSON to stderr
+  --json               Emit raw JSON events on stdout (agentic result stays on stderr)
   --stdin              Read the prompt from standard input
   --codex PATH         Codex executable to use when starting the daemon (default: codex)
   --version            Show the codex-cli version
@@ -73,6 +80,7 @@ Examples:
   codex-cli --socket /tmp/codex.sock --thread THREAD_ID "Continue the review"
   codex-cli --broker start
   codex-cli --broker threads
+  codex-cli --broker threads --threads-scope workspace
   codex-cli --broker --new --prompt "Review the current change"
   codex-cli --broker --new --image failure.png --prompt "Explain this failure"
   codex-cli --broker --prompt "Continue the review"
@@ -82,7 +90,7 @@ Examples:
 const AGENTIC_SYSTEM_ERROR_EXIT_CODE = 70;
 const AGENTIC_CONTRACT_ERROR_EXIT_CODE = 72;
 const AGENTIC_RESERVED_EXIT_CODES = new Set([13]);
-const CLI_VERSION = "1.1.0";
+const CLI_VERSION = "1.2.1";
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_HELPER_OUTPUT_BYTES = 20 * 1024 * 1024;
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
@@ -125,6 +133,9 @@ function environmentValue(name, environment = process.env) {
 }
 
 const BROKER_ACTIONS = ["start", "status", "stop", "threads"];
+const THREAD_LIST_SCOPES = ["all", "workspace", "session"];
+const APPROVAL_CATEGORIES = { command: "approvalCommand", file: "approvalFile", permissions: "approvalPermissions", mcp: "approvalMcp" };
+const APPROVAL_MODES = ["decline", "accept", "accept-for-session"];
 const SHOW_CONFIG_MODES = ["set", "all"];
 const OPTION_DEFINITIONS = [
   { flags: ["--help", "-h"], key: "help", kind: "boolean", environment: "HELP" },
@@ -132,6 +143,7 @@ const OPTION_DEFINITIONS = [
   { flags: ["--socket"], key: "socket", kind: "value" }, { flags: ["--direct"], key: "direct", kind: "boolean" },
   { flags: ["--broker"], key: "broker", kind: "broker" }, { flags: ["--broker-serve"], key: "brokerServe", kind: "boolean", impliesBroker: true },
   { flags: ["--broker-socket"], key: "brokerSocket", kind: "value" }, { flags: ["--prompt"], key: "prompt", kind: "append" }, { flags: ["--image"], key: "images", kind: "append" },
+  { flags: ["--threads-scope"], key: "threadsScope", kind: "thread-list-scope", environment: false },
   { flags: ["--config"], key: "configSources", kind: "config-file", environment: false }, { flags: ["--show-config"], key: "showConfig", kind: "show-config", environment: false },
   { flags: ["--current-thread"], key: "currentThread", kind: "boolean", environment: false },
   // Internal: hiai opts into the human-readable current-thread view. Keep the
@@ -145,6 +157,7 @@ const OPTION_DEFINITIONS = [
   { flags: ["--model"], key: "model", kind: "value", explicit: "modelExplicit" }, { flags: ["--clear-model"], key: "clearModel", kind: "boolean" },
   { flags: ["--start-daemon"], key: "startDaemon", kind: "boolean" }, { flags: ["--cwd"], key: "cwd", kind: "value" },
   { flags: ["--timeout"], key: "timeout", kind: "positive-number" }, { flags: ["--approval"], key: "approval", kind: "approval" },
+  ...Object.entries(APPROVAL_CATEGORIES).map(([category, key]) => ({ flags: [`--approval-${category}`], key, kind: "approval-category" })),
   { flags: ["--approval-log"], key: "approvalLog", kind: "value" }, { flags: ["--experimental-api"], key: "experimentalApi", kind: "boolean" },
   { flags: ["--bash_completion", "--bash-completion"], key: "bashCompletion", kind: "boolean", environment: "BASH_COMPLETION" },
   { flags: ["--interactive"], key: "interactive", kind: "boolean" }, { flags: ["--repl"], key: "repl", kind: "boolean" },
@@ -177,6 +190,7 @@ const CONFIGURATION_FIELDS = [
   { key: "cwd", definition: optionDefinition("--cwd"), risk: "warn", pathValue: true },
   { key: "timeout", definition: optionDefinition("--timeout"), risk: "safe" },
   { key: "approval", definition: optionDefinition("--approval"), risk: "warn" },
+  ...Object.entries(APPROVAL_CATEGORIES).map(([category, key]) => ({ key, definition: optionDefinition(`--approval-${category}`), risk: "warn" })),
   { key: "approvalLog", definition: optionDefinition("--approval-log"), risk: "safe", pathValue: true },
   { key: "experimentalApi", definition: optionDefinition("--experimental-api"), risk: "safe" },
   { key: "interactive", definition: optionDefinition("--interactive"), risk: "safe" },
@@ -300,9 +314,9 @@ function assignOption(options, definition, value, source) {
     const number = Number(value);
     if (!Number.isFinite(number) || number <= 0) throw new Error(`${label} must be a positive number of seconds`);
     options[definition.key] = number;
-  } else if (definition.kind === "approval") {
-    if (typeof value !== "string") throw new Error(`${label} must be decline, accept, or accept-for-session`);
-    if (!["decline", "accept", "accept-for-session"].includes(value)) throw new Error(`${label} must be decline, accept, or accept-for-session`);
+  } else if (["approval", "approval-category"].includes(definition.kind)) {
+    const modes = definition.kind === "approval-category" ? ["inherit", ...APPROVAL_MODES] : APPROVAL_MODES;
+    if (typeof value !== "string" || !modes.includes(value)) throw new Error(`${label} must be ${modes.join(", ").replace(/, ([^,]+)$/, ", or $1")}`);
     options[definition.key] = value;
   } else if (definition.kind === "verbosity") {
     if (typeof value !== "string") throw new Error(`${label} must be low, medium, or high`);
@@ -310,6 +324,9 @@ function assignOption(options, definition, value, source) {
     options[definition.key] = value;
   } else if (definition.kind === "show-config") {
     if (!SHOW_CONFIG_MODES.includes(value)) throw new Error(`${label} must be set or all`);
+    options[definition.key] = value;
+  } else if (definition.kind === "thread-list-scope") {
+    if (typeof value !== "string" || !THREAD_LIST_SCOPES.includes(value)) throw new Error(`${label} must be all, workspace, or session`);
     options[definition.key] = value;
   } else if (definition.kind === "append") {
     const entry = { value, source };
@@ -361,7 +378,8 @@ function applyEnvironmentOverrides(options, environment = process.env) {
 }
 
 function createDefaultOptions(invocationCwd) {
-  const options = { cwd: invocationCwd, json: false, stdin: false, interactive: false, repl: false, interruptPending: false, startDaemon: false, direct: false, broker: false, brokerServe: false, new: false, clearModel: false, modelExplicit: false, threadExplicit: false, threadSwitchExplicit: false, threadSetName: undefined, stateExplicit: false, experimentalApi: false, bashCompletion: false, completionModels: false, completionCachedModels: false, completionThreads: false, completionThreadQuery: undefined, currentThread: false, currentThreadDetails: false, progress: true, interim: true, debug: false, diagnostics: false, agenticErrorCode: false, version: false, verbosity: "low", codex: "codex", state: ".codex-cli/codex-cli.json", timeout: 120, approval: "decline", prompt: [], images: [], threadParamSources: [], turnParamSources: [], threadParams: {}, turnParams: {}, threadParamsConfigured: false, configSources: [], showConfig: false, optionSources: {}, rawParameterSources: { threadParams: {}, turnParams: {} }, commandOptionKeys: new Set(), invocationCwd };
+  const options = { cwd: invocationCwd, json: false, stdin: false, interactive: false, repl: false, interruptPending: false, startDaemon: false, direct: false, broker: false, brokerServe: false, new: false, clearModel: false, modelExplicit: false, threadExplicit: false, threadSwitchExplicit: false, threadSetName: undefined, stateExplicit: false, experimentalApi: false, bashCompletion: false, completionModels: false, completionCachedModels: false, completionThreads: false, completionThreadQuery: undefined, threadsScope: "all", currentThread: false, currentThreadDetails: false, progress: true, interim: true, debug: false, diagnostics: false, agenticErrorCode: false, version: false, verbosity: "low", codex: "codex", state: ".codex-cli/codex-cli.json", timeout: 120, approval: "decline", prompt: [], images: [], threadParamSources: [], turnParamSources: [], threadParams: {}, turnParams: {}, threadParamsConfigured: false, configSources: [], showConfig: false, optionSources: {}, rawParameterSources: { threadParams: {}, turnParams: {} }, commandOptionKeys: new Set(), invocationCwd };
+  for (const key of Object.values(APPROVAL_CATEGORIES)) options[key] = "inherit";
   for (const field of CONFIGURATION_FIELDS) {
     if (field.definition) options.optionSources[field.definition.key] = defaultSource();
   }
@@ -431,6 +449,7 @@ function agenticModeRequested(argv, environment = process.env) {
 
 const AGENTIC_RESULT_INSTRUCTIONS = `For script integration, your final assistant message must contain exactly one JSON object and no Markdown or other text:
 {"goal_achieved":boolean,"agentic_exit_code":integer,"summary":"short result","reason":"why the goal was or was not achieved"}
+Communicate interim progress normally in plain text; the JSON-only requirement applies only to your final message.
 Set goal_achieved to true only when the requested task is fully complete and no required work remains. Requested edits must be applied, and requested checks or tests must be completed unless the user explicitly allowed them to be skipped. Set it to false when work is partial, blocked, denied, impossible, materially uncertain, or missing required verification. Use agentic_exit_code 0 as the default when goal_achieved is true and 1 as the default when it is false. When the user's prompt explicitly assigns a code to an observed result, use that code even when the task was completed: codes 1-12 and 14-15 may accompany either goal_achieved value. Code 0 requires goal_achieved true. Never use code 13.`;
 const AGENTIC_RESULT_INSTRUCTIONS_MARKER = "For script integration, your final assistant message must contain exactly one JSON object and no Markdown or other text:";
 
@@ -480,9 +499,9 @@ function finalAgentMessage(turn) {
   return [...(turn?.items ?? [])].reverse().find((item) => item?.type === "agentMessage" && typeof item.text === "string")?.text;
 }
 
-function emitAgenticResult(options, message, output = stdout) {
+function emitAgenticResult(message, output = stderr) {
   const result = parseAgenticResult(message);
-  output.write(options.json ? `${JSON.stringify(result)}\n` : `${result.summary}\n`);
+  output.write(`${JSON.stringify(result)}\n`);
   process.exitCode = result.agentic_exit_code;
   return result;
 }
@@ -674,6 +693,9 @@ function configurationWarnings(options) {
   };
   const approvalSource = options.optionSources.approval;
   if (["accept", "accept-for-session"].includes(options.approval)) add(`approval=${options.approval}`, approvalSource);
+  for (const key of Object.values(APPROVAL_CATEGORIES)) {
+    if (["accept", "accept-for-session"].includes(options[key])) add(`${key}=${options[key]}`, options.optionSources[key]);
+  }
   const codexSource = options.optionSources.codex;
   if (options.codex !== "codex") add(`codex=${options.codex}`, codexSource);
   const socketSource = options.optionSources.socket;
@@ -1534,7 +1556,11 @@ function bashCompletionScript(options) {
     "}",
     "",
     "_codex_cli_complete() {",
-    "  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]}",
+    "  # Bash 3.2 can call a completion handler while it has not populated",
+    "  # COMP_CWORD (notably after an option followed by a space). Do not let",
+    "  # that malformed completion context leak a bad-array-subscript error.",
+    "  [[ ${COMP_CWORD+x} && $COMP_CWORD =~ ^[0-9]+$ && ${#COMP_WORDS[@]} -gt 0 ]] || { COMPREPLY=(); return 0; }",
+    "  local cur=${COMP_WORDS[COMP_CWORD]-} prev=${COMP_WORDS[COMP_CWORD-1]-}",
     "  local completion_cwd=$PWD completion_codex=$_CODEX_CLI_DEFAULT_CODEX context_start=1 index",
     "  [[ ${COMP_WORDS[0]##*/} == node ]] && context_start=2",
     "  _CODEX_CLI_THREAD_CONTEXT_ARGS=()",
@@ -1546,7 +1572,7 @@ function bashCompletionScript(options) {
     "        if ((index + 1 < COMP_CWORD - 1)); then ((index += 1)); _codex_cli_unquote_completion_word \"${COMP_WORDS[index]}\"; _CODEX_CLI_THREAD_CONTEXT_ARGS+=(\"$_CODEX_CLI_COMPLETION_WORD\"); fi ;;",
     "      --direct|--new|--start-daemon|--repl) _CODEX_CLI_THREAD_CONTEXT_ARGS+=(\"${COMP_WORDS[index]}\"); case ${COMP_WORDS[index+1]-} in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|0|1) ((index += 1)); _CODEX_CLI_THREAD_CONTEXT_ARGS+=(\"${COMP_WORDS[index]}\") ;; esac ;;",
     "      --broker) _CODEX_CLI_THREAD_CONTEXT_ARGS+=(\"${COMP_WORDS[index]}\"); case ${COMP_WORDS[index+1]-} in start|status|stop|threads|[Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|0|1) ((index += 1)); _CODEX_CLI_THREAD_CONTEXT_ARGS+=(\"${COMP_WORDS[index]}\") ;; esac ;;",
-    "      --prompt|--image|--state|--model|--timeout|--approval|--approval-log|--thread-set-name|--config-json|--thread-params|--turn-params|--verbosity|--thread|--thread-switch) ((index + 1 < COMP_CWORD - 1)) && ((index += 1)) ;;",
+    "      --prompt|--image|--state|--model|--timeout|--approval|--approval-command|--approval-file|--approval-permissions|--approval-mcp|--approval-log|--thread-set-name|--config-json|--thread-params|--turn-params|--verbosity|--thread|--thread-switch|--threads-scope) ((index + 1 < COMP_CWORD - 1)) && ((index += 1)) ;;",
     "      --show-config) if ((index + 1 < COMP_CWORD - 1)) && [[ ${COMP_WORDS[index+1]} != -* ]]; then ((index += 1)); fi ;;",
     "      --help|-h|--version|--current-thread|--clear-model|--experimental-api|--interactive|--interrupt-pending|--progress|--interim|--debug|--diagnostics|--agentic-error-code|--json|--stdin) case ${COMP_WORDS[index+1]-} in [Tt][Rr][Uu][Ee]|[Ff][Aa][Ll][Ss][Ee]|[Yy][Ee][Ss]|[Nn][Oo]|[Oo][Nn]|[Oo][Ff][Ff]|0|1) ((index += 1)) ;; esac ;;",
     "    esac",
@@ -1561,6 +1587,8 @@ function bashCompletionScript(options) {
     "  case $prev in",
     "    --model) _codex_cli_model_values \"$completion_cwd\" \"$completion_codex\"; _codex_cli_words \"$_CODEX_CLI_MODEL_CACHE\" \"$cur\"; return ;;",
     "    --thread|--thread-switch) _codex_cli_thread_values selector \"$cur\"; _codex_cli_thread_words \"$_CODEX_CLI_THREAD_CACHE\" \"$cur\"; return ;;",
+    "    --threads-scope) _codex_cli_words 'all workspace session' \"$cur\"; return ;;",
+    "    --approval-command|--approval-file|--approval-permissions|--approval-mcp) _codex_cli_words 'inherit decline accept accept-for-session' \"$cur\"; return ;;",
     "    --approval) _codex_cli_words 'decline accept accept-for-session' \"$cur\"; return ;;",
     "    --verbosity) _codex_cli_words 'low medium high' \"$cur\"; return ;;",
     "    --show-config) if [[ $cur != -* ]]; then _codex_cli_words 'set all' \"$cur\"; return; fi ;;",
@@ -1576,7 +1604,7 @@ function bashCompletionScript(options) {
     "    _codex_cli_words 'start status stop threads' \"$cur\"; return",
     "  fi",
     "  if [[ $cur == -* ]]; then",
-    "    _codex_cli_words '--socket --direct --broker --broker-socket --prompt --image --config --show-config --config-json --thread-params --turn-params --thread --thread-switch --thread-set-name --new --state --current-thread --model --clear-model --start-daemon --cwd --timeout --approval --approval-log --experimental-api --interactive --repl --interrupt-pending --verbosity --progress --interim --debug --diagnostics --agentic-error-code --json --stdin --codex --bash_completion --bash-completion --help -h --version' \"$cur\"",
+    "    _codex_cli_words '--socket --direct --broker --broker-socket --prompt --image --config --show-config --config-json --thread-params --turn-params --thread --thread-switch --thread-set-name --threads-scope --new --state --current-thread --model --clear-model --start-daemon --cwd --timeout --approval --approval-command --approval-file --approval-permissions --approval-mcp --approval-log --experimental-api --interactive --repl --interrupt-pending --verbosity --progress --interim --debug --diagnostics --agentic-error-code --json --stdin --codex --bash_completion --bash-completion --help -h --version' \"$cur\"",
     "  fi",
     "}",
     "",
@@ -1707,14 +1735,12 @@ function formatThreadItem(item, verbosity = "low", phase = "completed") {
     case "plan":
       return phase === "started" ? undefined : `📋 Plan:\n${indented(item.text ?? "")}`;
     case "commandExecution": {
-      if (verbosity !== "high") return undefined;
       let result = `⚙️ Command ${state}${timing(item)}: ${item.command}`;
       if (verbosity === "high" && item.cwd) result += `\n  cwd: ${item.cwd}`;
       if (verbosity === "high" && item.aggregatedOutput) result += `\n  output:\n${indented(item.aggregatedOutput.replace(/\n$/, ""))}`;
       return result;
     }
     case "fileChange": {
-      if (verbosity !== "high") return undefined;
       const changes = (item.changes ?? []).map((change) => `${change.kind}: ${change.path}`);
       let result = `📝 File change ${state}${changes.length ? `: ${changes.join(", ")}` : ""}`;
       if (verbosity === "high") {
@@ -1723,7 +1749,6 @@ function formatThreadItem(item, verbosity = "low", phase = "completed") {
       return result;
     }
     case "mcpToolCall": {
-      if (verbosity !== "high") return undefined;
       let result = `🔌 MCP tool ${state}${timing(item)}: ${item.server}.${item.tool}`;
       if (verbosity === "high") {
         result += `\n  arguments:\n${indented(printable(item.arguments))}`;
@@ -1733,7 +1758,6 @@ function formatThreadItem(item, verbosity = "low", phase = "completed") {
       return result;
     }
     case "dynamicToolCall": {
-      if (verbosity !== "high") return undefined;
       const name = [item.namespace, item.tool].filter(Boolean).join(".");
       let result = `🛠️ Tool ${state}${timing(item)}: ${name}`;
       if (verbosity === "high") {
@@ -1782,28 +1806,43 @@ class ProgressSpinner {
     this.frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     this.frame = 0;
     this.visible = false;
+    this.paused = false;
     this.label = "Codex is working";
+    this.timer = undefined;
   }
 
   render() {
-    if (!this.enabled) return;
+    if (!this.enabled || this.paused) return;
     this.output.write(`\r\x1b[2K${this.frames[this.frame++ % this.frames.length]} ${this.label}`);
     this.visible = true;
   }
 
   start(label = "Codex is working") {
-    if (!this.enabled || this.visible) return;
+    if (!this.enabled || this.paused || this.visible) return;
     this.label = label;
     this.render();
+    this.timer = setInterval(() => this.render(), 120);
+    this.timer.unref?.();
   }
 
   advance() {
-    if (!this.enabled) return;
+    if (!this.enabled || this.paused) return;
     if (this.visible) this.render();
     else this.start();
   }
 
+  pause() {
+    this.paused = true;
+    this.stop();
+  }
+
+  resume() {
+    this.paused = false;
+  }
+
   stop() {
+    clearInterval(this.timer);
+    this.timer = undefined;
     if (this.visible) this.output.write("\r\x1b[2K");
     this.visible = false;
   }
@@ -1829,65 +1868,84 @@ function showWelcomeBanner(options, output = stderr, force = false) {
   output.write(`codex-cli v${CLI_VERSION} — ready\n`);
 }
 
-function interimAgentSummary(text) {
-  try {
-    const value = JSON.parse(text);
-    return isJsonObject(value) && typeof value.summary === "string" && value.summary.trim() ? value.summary.trim() : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function createHumanRenderer(options, progress, output = stdout, diagnostics = stderr) {
   const streamedAgentItems = new Set();
-  const renderedAgenticSummaries = new Set();
   const streamBuffers = new Map();
   const renderedItems = new Set();
   const renderedTexts = new Set();
   const startedItems = new Set();
+  const emittedLengths = new Map();
+  let activeAgentItem;
+  let agentLineOpen = false;
   let lastDiagnosticType;
   const visible = () => progress?.stop();
-  const renderAgenticSummary = (itemId, text) => {
-    const summary = interimAgentSummary(text);
-    if (!summary || renderedAgenticSummaries.has(itemId)) return false;
+  const finish = () => {
+    if (agentLineOpen) output.write("\n");
+    agentLineOpen = false;
+    activeAgentItem = undefined;
+    progress?.resume?.();
+  };
+  const writeAgentDelta = (itemId, delta) => {
+    if (!delta) return;
+    if (activeAgentItem !== itemId) finish();
+    // stdout and stderr share the terminal line, even when stdout uses tee.
+    // Suspend redraws until this message is followed by a newline.
+    progress?.pause?.();
+    activeAgentItem = itemId;
+    output.write(delta);
+    agentLineOpen = !delta.endsWith("\n");
+  };
+  const renderAgenticText = (itemId, text = "") => {
+    // Buffer the structured final contract until validation. Ordinary assistant
+    // commentary streams immediately, including when stdout is piped to tee.
+    if (!text.trimStart() || text.trimStart().startsWith("{")) return;
+    const delta = text.slice(emittedLengths.get(itemId) ?? 0);
+    if (!delta) return;
     visible();
-    renderedAgenticSummaries.add(itemId);
-    diagnostics.write(`codex-cli: ${summary}\n`);
-    return true;
+    emittedLengths.set(itemId, text.length);
+    writeAgentDelta(itemId, delta);
   };
   return {
+    finish,
     agentDelta(itemId, delta = "") {
       if (options.json || !options.interim) return;
       visible();
       streamedAgentItems.add(itemId);
       streamBuffers.set(itemId, `${streamBuffers.get(itemId) ?? ""}${delta}`);
       if (options.agenticErrorCode) {
-        renderAgenticSummary(itemId, streamBuffers.get(itemId));
+        renderAgenticText(itemId, streamBuffers.get(itemId));
         return;
       }
-      output.write(delta);
+      writeAgentDelta(itemId, delta);
     },
     item(item, phase = "completed") {
       if (options.json) return;
       if (!item) return;
       if (item.type === "agentMessage") {
         if (!options.interim && phase !== "completed") return;
-        if (options.agenticErrorCode) {
-          if (phase !== "started" && options.interim) renderAgenticSummary(item.id, item.text);
-          return;
-        }
+        if (options.agenticErrorCode && !options.interim) return;
+        if (phase !== "started" && activeAgentItem !== undefined &&
+            (activeAgentItem === item.id || streamBuffers.get(activeAgentItem) === item.text)) finish();
         if (phase === "started" || renderedItems.has(item.id) || streamedAgentItems.has(item.id) || renderedTexts.has(item.text) || [...streamBuffers.values()].includes(item.text)) return;
         visible();
         renderedItems.add(item.id);
         renderedTexts.add(item.text);
-        output.write(item.text ?? "");
+        if (options.agenticErrorCode) {
+          renderAgenticText(item.id, item.text);
+          finish();
+        } else {
+          writeAgentDelta(item.id, item.text ?? "");
+          finish();
+        }
         return;
       }
+      finish();
       const keys = phase === "started" ? startedItems : renderedItems;
       if (keys.has(item.id)) return;
       const formatted = formatThreadItem(item, options.verbosity, phase);
       if (!formatted) return;
       visible();
+      finish();
       keys.add(item.id);
       const separator = lastDiagnosticType && lastDiagnosticType !== item.type ? "\n" : "";
       lastDiagnosticType = item.type;
@@ -1902,9 +1960,11 @@ async function logApproval(options, request, decision) {
   const entry = [
     "[[approval]]",
     `timestamp = ${quote(new Date().toISOString())}`,
-    `thread_id = ${quote(request.params.threadId)}`,
+    `thread_id = ${quote(request.params.threadId ?? request.params.conversationId)}`,
     `turn_id = ${quote(request.params.turnId)}`,
     `method = ${quote(request.method)}`,
+    `category = ${quote(approvalCategory(request))}`,
+    `policy = ${quote(options.interactive ? "interactive" : approvalPolicy(options, request))}`,
     `command = ${quote(request.params.command)}`,
     `decision = ${quote(decision)}`,
     "",
@@ -1917,45 +1977,124 @@ async function logApproval(options, request, decision) {
   }
 }
 
-async function approvalResult(options, request) {
-  debug(options, `received ${request.method} for turn ${request.params.turnId ?? "unknown"}`);
-  let result;
-  if (options.interactive) {
-    if (!stdin.isTTY) throw new Error("cannot answer an approval request because standard input is not a terminal");
-    const prompt = createInterface({ input: stdin, output: stderr });
-    try {
-      const answer = await prompt.question(`codex-cli: approve ${request.params.command ?? "this command"}? [y/N] `);
-      result = { decision: /^y(es)?$/i.test(answer.trim()) ? "accept" : "decline" };
-    } finally {
-      prompt.close();
-    }
-  } else {
-    if (options.json) stdout.write(`${JSON.stringify(request)}\n`);
-    else {
-      const command = request.params.command ?? "command";
-      stderr.write(`codex-cli: approval requested for ${command}; ${options.approval}\n`);
-    }
-    result = { decision: options.approval === "accept-for-session" ? "acceptForSession" : options.approval };
-  }
-  await logApproval(options, request, result.decision);
-  return result;
-}
-
-function isApprovalRequest(request) {
-  return typeof request.method === "string" && request.method.endsWith("/requestApproval");
+function isLegacyApprovalRequest(request) {
+  return ["execCommandApproval", "applyPatchApproval"].includes(request.method);
 }
 
 function isElicitationRequest(request) {
-  // The app-server currently proxies MCP elicitation as
-  // `mcpServer/elicitation/request`; accept the MCP wire name too so this
-  // remains safe if the proxy stops rewriting it.
-  return request.method === "mcpServer/elicitation/request" || request.method === "elicitation/create";
+  return ["mcpServer/elicitation/request", "elicitation/create"].includes(request.method);
+}
+
+function isApprovalRequest(request) {
+  return (typeof request.method === "string" && request.method.endsWith("/requestApproval")) || isLegacyApprovalRequest(request) || isElicitationRequest(request);
+}
+
+function approvalCategory(request) {
+  if (isElicitationRequest(request)) return "mcp";
+  if (["item/commandExecution/requestApproval", "execCommandApproval"].includes(request.method)) return "command";
+  if (["item/fileChange/requestApproval", "applyPatchApproval"].includes(request.method)) return "file";
+  if (request.method === "item/permissions/requestApproval") return "permissions";
+  return "other";
+}
+
+function approvalPolicy(options, request) {
+  const specific = options[APPROVAL_CATEGORIES[approvalCategory(request)]];
+  return specific && specific !== "inherit" ? specific : options.approval;
+}
+
+function automaticApprovalDecision(options, request) {
+  const policy = approvalPolicy(options, request);
+  return policy === "accept-for-session" ? "acceptForSession" : policy;
+}
+
+function approvalDescription(request) {
+  const params = request.params ?? {};
+  return params.command ?? params.message ?? params.description ?? params.reason ?? request.method;
+}
+
+// An approval policy supplies consent, not arbitrary form data or device proofs.
+function automaticElicitationContent(request) {
+  const params = request.params ?? {};
+  if (params.mode === "openai/userVerification") return undefined;
+  if (params.mode === "url") return null;
+  const schema = params.requestedSchema;
+  if (!schema) return null;
+  if (schema.type !== "object" || schema.oneOf || schema.anyOf || schema.allOf || schema.$ref) return undefined;
+  const content = Object.create(null);
+  for (const name of schema.required ?? []) {
+    const field = schema.properties?.[name];
+    if (field?.type === "boolean" && /^(approve|approved|confirm|confirmed|allow|consent)$/i.test(name)) content[name] = true;
+    else if (["decision", "action", "approval"].includes(name)) {
+      const values = field?.enum ?? field?.oneOf?.map((option) => option.const) ?? [];
+      const value = values.find((value) => /^(accept|approve|approved|allow|yes|confirm)$/i.test(value));
+      if (value === undefined) return undefined;
+      content[name] = value;
+    } else return undefined;
+  }
+  return content;
+}
+
+function approvalResponse(request, decision, content) {
+  const accepted = decision === "accept" || decision === "acceptForSession";
+  if (isElicitationRequest(request)) {
+    if (!accepted || request.params?.mode === "openai/userVerification") return { action: "decline" };
+    const values = content ?? automaticElicitationContent(request);
+    if (values === undefined) return { action: "decline" };
+    return values === null ? { action: "accept" } : { action: "accept", content: values };
+  }
+  if (request.method === "item/permissions/requestApproval") {
+    return { permissions: accepted ? request.params.permissions : {}, scope: decision === "acceptForSession" ? "session" : "turn" };
+  }
+  if (isLegacyApprovalRequest(request)) {
+    return { decision: accepted ? (decision === "acceptForSession" ? "approved_for_session" : "approved") : { denied: { rejection: "Declined by codex-cli approval policy" } } };
+  }
+  return { decision };
 }
 
 function declinedServerRequestResult(request) {
-  // Server-request methods do not share one response schema. In particular,
-  // MCP elicitation expects `{ action: "decline" }`, not an approval decision.
-  return isElicitationRequest(request) ? { action: "decline" } : { decision: "decline" };
+  return approvalResponse(request, "decline");
+}
+
+async function terminalApproval(request) {
+  const prompt = createInterface({ input: stdin, output: stderr });
+  try {
+    const params = request.params ?? {};
+    if (params.permissions) stderr.write(`Permissions: ${JSON.stringify(params.permissions)}\n`);
+    if (params.url) stderr.write(`URL: ${params.url}\n`);
+    if (params.mode === "openai/userVerification") {
+      stderr.write("codex-cli: device verification requires the Codex UI; declined\n");
+      return { decision: "decline" };
+    }
+    const answer = await prompt.question(`codex-cli: approve ${approvalDescription(request)}? [y/N] `);
+    if (!/^y(es)?$/i.test(answer.trim())) return { decision: "decline" };
+    if (isElicitationRequest(request) && automaticElicitationContent(request) === undefined) {
+      stderr.write(`Requested form schema: ${JSON.stringify(params.requestedSchema)}\n`);
+      const value = await prompt.question("Form content (JSON object, empty to decline): ");
+      if (!value.trim()) return { decision: "decline" };
+      try {
+        const content = JSON.parse(value);
+        if (content && typeof content === "object" && !Array.isArray(content)) return { decision: "accept", content };
+      } catch {}
+      stderr.write("codex-cli: invalid form JSON; declined\n");
+      return { decision: "decline" };
+    }
+    return { decision: "accept" };
+  } finally { prompt.close(); }
+}
+
+async function approvalResult(options, request) {
+  debug(options, `received ${request.method} for turn ${request.params.turnId ?? "unknown"}`);
+  if (options.interactive && !stdin.isTTY) throw new Error("cannot answer an approval request because standard input is not a terminal");
+  const answer = options.interactive ? await terminalApproval(request) : { decision: automaticApprovalDecision(options, request) };
+  const result = approvalResponse(request, answer.decision, answer.content);
+  const decision = result.action ?? (request.method === "item/permissions/requestApproval" ? answer.decision : result.decision);
+  if (!options.interactive) {
+    if (options.json) stdout.write(`${JSON.stringify(request)}\n`);
+    else stderr.write(`codex-cli: approval requested for ${approvalDescription(request)}; ${typeof decision === "string" ? decision : "decline"}\n`);
+  }
+  if (isElicitationRequest(request) && result.action === "decline" && answer.decision !== "decline") stderr.write("codex-cli: elicitation requires form input (--interactive) or device verification in the Codex UI; declined\n");
+  await logApproval(options, request, typeof decision === "string" ? decision : "decline");
+  return result;
 }
 
 async function userInputResult(options, request) {
@@ -1990,6 +2129,8 @@ function serverRequestResult(options, request) {
 const BROKER_VERSION = 1;
 const BROKER_CAPABILITIES = [
   "agentic-result-v1",
+  "all-approvals-v1",
+  "approval-categories-v1",
   "image-attachments-v1",
   "prompt-attachment-actions-v1",
   "thread-selectors-v1",
@@ -1997,6 +2138,7 @@ const BROKER_CAPABILITIES = [
   "thread-label-v1",
   "turn-commit-ack-v1",
   "thread-id-action-context-v1",
+  "idle-restart-v1",
 ];
 const BROKER_MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_BROKER_START_TIMEOUT_MS = 60000;
@@ -2143,11 +2285,90 @@ async function probeBroker(socketPath, timeoutMs = 500) {
   } catch { return undefined; }
 }
 
+// Probe the executable selected by PATH (or --codex), not a shared model cache.
+async function codexRuntime(options, previous) {
+  const candidates = options.codex.includes("/") || options.codex.includes("\\")
+    ? [path.resolve(options.cwd, options.codex)]
+    : (process.env.PATH ?? "").split(path.delimiter).flatMap((directory) =>
+      (process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";")] : [""])
+        .map((extension) => path.resolve(options.cwd, directory, options.codex + extension)));
+  let executable;
+  for (const candidate of candidates) {
+    try {
+      const info = await stat(candidate);
+      if (info.isFile() && (process.platform === "win32" || (info.mode & 0o111))) { executable = realpathSync(candidate); break; }
+    } catch {}
+  }
+  if (!executable) throw new Error(`cannot resolve Codex executable: ${options.codex}`);
+  const info = await stat(executable);
+  const fingerprint = `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}`;
+  if (previous?.executable === executable && previous.fingerprint === fingerprint) return previous;
+  const version = await new Promise((resolve, reject) => {
+    const child = spawn(executable, ["--version"], { cwd: options.cwd, stdio: ["ignore", "pipe", "ignore"] });
+    let output = "";
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`Codex version check timed out: ${executable}`)); }, 3000);
+    child.stdout.on("data", (chunk) => { output = (output + chunk).slice(0, 4096); });
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("close", (code) => { clearTimeout(timer); code === 0 ? resolve(output.trim() || "unknown") : reject(new Error(`Codex version check failed: ${executable} (exit ${code})`)); });
+  });
+  return { executable, version, fingerprint };
+}
+
+async function refreshBrokerRuntime(options, initialStatus) {
+  const { socketPath, pidPath } = resolveBrokerPaths(options);
+  const runtime = await codexRuntime(options, initialStatus.codexRuntime);
+  const matches = (status) => status?.codexRuntime && JSON.stringify(status.codexRuntime) === JSON.stringify(runtime);
+  if (matches(initialStatus)) return initialStatus;
+  // Legacy brokers cannot atomically refuse a restart while busy.
+  if (!initialStatus.capabilities?.includes("idle-restart-v1")) {
+    stderr.write("codex-cli: broker cannot check Codex version changes; restart it manually when idle\n");
+    return initialStatus;
+  }
+  const deadline = Date.now() + options.timeout * 1000;
+  const lockPath = `${pidPath}.restart-lock`;
+  let lock;
+  try {
+    while (!lock) {
+      try { lock = await open(lockPath, "wx", 0o600); }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (Date.now() >= deadline) throw Object.assign(new Error(`timed out waiting for broker restart lock; prompt was not submitted: ${lockPath}`), { exitCode: 75 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    let status = await probeBroker(socketPath);
+    if (matches(status)) return status;
+    if (status) {
+      const oldVersion = status.codexRuntime?.version ?? "unknown";
+      stderr.write(`codex-cli: Codex runtime changed (${oldVersion} -> ${runtime.version}); waiting for idle broker\n`);
+      for (;;) {
+        // Check and reserve idle shutdown in the broker, closing the status/run race.
+        const response = await brokerControl(socketPath, { type: "stop", instanceId: status.instanceId, idleOnly: true });
+        if (response.type === "stopped") break;
+        if (response.code !== "BUSY") throw new Error(response.message ?? "broker refused idle restart");
+        if (Date.now() >= deadline) throw Object.assign(new Error("broker is busy; Codex runtime restart deferred; prompt was not submitted"), { exitCode: 75 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      while ((await readBrokerMetadata(pidPath))?.instanceId === status.instanceId) {
+        if (Date.now() >= deadline) throw new Error("timed out waiting for old broker shutdown; prompt was not submitted");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    await startBroker({ ...options, experimentalApi: options.experimentalApi || status?.experimentalApi }, { startupTimeoutMs: Math.max(1, deadline - Date.now()) });
+    status = await probeBroker(socketPath);
+    if (!status) throw new Error("replacement broker is not ready; prompt was not submitted");
+    return status;
+  } finally {
+    if (lock) { await lock.close(); await unlinkIfPresent(lockPath); }
+  }
+}
+
 async function startBroker(options, { startupTimeoutMs } = {}) {
   const { socketPath, pidPath } = resolveBrokerPaths(options);
   const namedPipe = isWindowsNamedPipe(socketPath);
-  const running = await probeBroker(socketPath);
+  let running = await probeBroker(socketPath);
   if (running) {
+    running = await refreshBrokerRuntime(options, running);
     if (options.experimentalApi && !running.experimentalApi) throw new Error("broker is already running without --experimental-api; stop it before restarting with experimental API support");
     stderr.write(`codex-cli: broker already running (pid ${running.pid})\n`);
     return;
@@ -2193,6 +2414,33 @@ async function startBroker(options, { startupTimeoutMs } = {}) {
   const detail = options.diagnostics ? await brokerDiagnosticTail(pidPath) : "";
   const diagnosticDetail = options.diagnostics ? (detail ? `: ${detail}` : " (broker child provided no stderr)") : "";
   throw new Error(`broker failed to become ready within ${effectiveStartupTimeoutMs / 1000} seconds${diagnosticDetail}${modelCacheRecoveryInstruction(detail)}`);
+}
+
+// Only validated prompt execution reaches this path; inspection and completion
+// never create a broker. Serialize concurrent first prompts for this workspace.
+async function ensurePromptBroker(options) {
+  const { socketPath, pidPath } = resolveBrokerPaths(options);
+  if (await probeBroker(socketPath)) return;
+  await mkdir(path.dirname(pidPath), { recursive: true, mode: 0o700 });
+  const lockPath = `${pidPath}.start-lock`;
+  const deadline = Date.now() + options.timeout * 1000;
+  let lock;
+  try {
+    while (!lock) {
+      try { lock = await open(lockPath, "wx", 0o600); }
+      catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        if (await probeBroker(socketPath)) return;
+        if (Date.now() >= deadline) throw Object.assign(new Error(`timed out waiting for broker startup; prompt was not submitted (lock: ${lockPath})`), { exitCode: 75 });
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    if (!await probeBroker(socketPath)) {
+      await startBroker(options, { startupTimeoutMs: Math.max(1, deadline - Date.now()) });
+    }
+  } finally {
+    if (lock) { await lock.close(); await unlinkIfPresent(lockPath); }
+  }
 }
 
 async function statusBroker(options) {
@@ -2342,6 +2590,12 @@ async function resolveThreadSelector(client, selector) {
   throw missingThreadSelector(trimmedSelector);
 }
 
+function threadIsInWorkspace(thread, workspace) {
+  if (typeof thread?.cwd !== "string" || !thread.cwd) return false;
+  const threadCwd = path.resolve(thread.cwd);
+  return threadCwd === workspace || threadCwd.startsWith(`${workspace}${path.sep}`);
+}
+
 function formatThreadListRow(thread) {
   const createdAt = thread.createdAt ? new Date(thread.createdAt * 1000).toISOString() : "-";
   const updatedAt = thread.updatedAt ? new Date(thread.updatedAt * 1000).toISOString() : "-";
@@ -2365,7 +2619,7 @@ async function listBrokerThreads(options) {
     socket.once("close", () => { if (!finished) finish(new Error("broker connection closed before thread listing completed")); });
     socket.once("connect", () => {
       if (!options.json) stdout.write("ID\tSTATUS\tARCHIVED\tCREATED\tUPDATED\tCWD\tTITLE\n");
-      sendBrokerMessage(socket, { type: "threads" });
+      sendBrokerMessage(socket, { type: "threads", scope: options.threadsScope });
     });
     new JsonLinePeer(socket, (message) => {
       if (message.type === "thread-list-item") {
@@ -2508,6 +2762,9 @@ function validateBrokerRun(request, workspace) {
   if (request.promptParts === undefined) request.promptParts = promptActionParts(request.prompt);
   else validatePromptParts(request.promptParts);
   if (!["decline", "accept", "accept-for-session"].includes(request.approval)) throw new Error("invalid broker approval mode");
+  for (const key of Object.values(APPROVAL_CATEGORIES)) {
+    if (request[key] !== undefined && !["inherit", ...APPROVAL_MODES].includes(request[key])) throw new Error(`invalid broker ${key} mode`);
+  }
   if (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 86400) throw new Error("broker timeout must be between 0 and 86400 seconds");
   if (!request.new && typeof request.threadId !== "string") throw new Error("broker request requires a threadId or new=true");
   if (request.autoNewOnStale !== undefined && typeof request.autoNewOnStale !== "boolean") throw new Error("broker autoNewOnStale must be a boolean");
@@ -2573,11 +2830,22 @@ function codexErrorInfoDetails(info) {
   return `${kind}${httpStatusCode !== undefined && httpStatusCode !== null ? ` (HTTP ${httpStatusCode})` : ""}`;
 }
 
+const UPSTREAM_MODEL_UPGRADE_ERROR = /\bmodel requires a newer version of Codex\b/i;
+
+function upstreamModelUpgradeInstruction(details) {
+  if (!UPSTREAM_MODEL_UPGRADE_ERROR.test(details ?? "")) return "";
+  return "\nYour installed Codex CLI cannot use this model. Run `codex update`, then restart the hiai broker (`hiai stop`) and rerun the command.";
+}
+
 function turnErrorDetails(error) {
-  if (!error || typeof error !== "object") return typeof error === "string" && error.trim() ? error : undefined;
+  if (!error || typeof error !== "object") {
+    const details = typeof error === "string" && error.trim() ? error : undefined;
+    return details ? `${details}${upstreamModelUpgradeInstruction(details)}` : undefined;
+  }
   const values = [error.message, error.additionalDetails, codexErrorInfoDetails(error.codexErrorInfo)]
     .filter((value) => typeof value === "string" && value.trim());
-  return [...new Set(values)].join(" — ") || printable(error);
+  const details = [...new Set(values)].join(" — ") || printable(error);
+  return `${details}${upstreamModelUpgradeInstruction(details)}`;
 }
 
 const CORRECTABLE_HTTP_STATUSES = new Set([408, 409, 421, 425, 429]);
@@ -2697,6 +2965,9 @@ async function serveBroker(options) {
   const { socketPath, pidPath } = resolveBrokerPaths(options);
   const namedPipe = isWindowsNamedPipe(socketPath);
   const instanceId = randomBytes(16).toString("hex");
+  const runtime = await codexRuntime(options);
+  options.codex = runtime.executable;
+  let retiring = false;
   let active;
   let shuttingDown = false;
   let appHealthy = true;
@@ -2760,27 +3031,32 @@ async function serveBroker(options) {
         active.peer.send({ type: "user-input", requestId, questions: request.params.questions });
       });
     }
-    if (!active || request.params?.threadId !== active.threadId || request.params?.turnId !== active.turnId) return declinedServerRequestResult(request);
+    const requestThreadId = request.params?.threadId ?? request.params?.conversationId;
+    const turnMatches = request.params?.turnId === active?.turnId || ((isElicitationRequest(request) || isLegacyApprovalRequest(request)) && request.params?.turnId == null);
+    if (!active || requestThreadId !== active.threadId || !turnMatches) return declinedServerRequestResult(request);
     if (!isApprovalRequest(request)) {
-      if (active.request.json) active.peer.send({ type: "event", event: { method: "warning", params: { message: `unsupported app-server request ${request.method}; declined` } } });
-      else active.peer.send({ type: "approval-handled", command: request.params?.command ?? request.method, reason: `unsupported app-server request ${request.method}`, decision: "decline" });
+      active.peer.send({ type: "warning", message: `unsupported app-server request ${request.method}; declined` });
       return declinedServerRequestResult(request);
     }
     let decision;
     if (active.request.interactive) {
-      if (active.pendingApproval) return { decision: "decline" };
+      if (active.pendingApproval) return declinedServerRequestResult(request);
       const requestId = randomBytes(16).toString("hex");
       decision = await new Promise((resolve) => {
         const timer = setTimeout(() => { if (active.pendingApproval?.requestId === requestId) active.pendingApproval = undefined; resolve("decline"); }, Math.min(active.request.timeout * 1000, 60000));
         active.pendingApproval = { requestId, resolve: (value) => { clearTimeout(timer); active.pendingApproval = undefined; resolve(value); } };
-        active.peer.send({ type: "approval", requestId, command: request.params.command, reason: request.params.reason });
+        active.peer.send({ type: "approval", requestId, command: approvalDescription(request), reason: request.params.reason, request });
       });
     } else {
-      decision = active.request.approval === "accept-for-session" ? "acceptForSession" : active.request.approval;
-      active.peer.send({ type: "approval-handled", command: request.params.command, reason: request.params.reason, decision });
+      decision = automaticApprovalDecision(active.request, request);
     }
-    await logApproval({ approvalLog: active.request.approvalLog }, request, decision);
-    return { decision };
+    const answer = typeof decision === "string" ? { decision } : decision;
+    const result = approvalResponse(request, answer.decision, answer.content);
+    const handledDecision = result.action ?? (request.method === "item/permissions/requestApproval" ? answer.decision : result.decision);
+    active.peer.send({ type: "approval-handled", method: request.method, category: approvalCategory(request), policy: active.request.interactive ? "interactive" : approvalPolicy(active.request, request), command: approvalDescription(request), reason: request.params.reason, decision: typeof handledDecision === "string" ? handledDecision : "decline" });
+    if (isElicitationRequest(request) && result.action === "decline" && answer.decision !== "decline") active.peer.send({ type: "warning", message: "elicitation requires form input (--interactive) or device verification in the Codex UI; declined" });
+    await logApproval(active.request, request, typeof handledDecision === "string" ? handledDecision : "decline");
+    return result;
   });
   await app.request("initialize", { clientInfo: { name: "codex-cli-broker", title: "Codex CLI broker", version: "0.1.0" }, capabilities: { experimentalApi: options.experimentalApi, requestAttestation: false } });
 
@@ -2819,10 +3095,12 @@ async function serveBroker(options) {
     return threads ?? completionThreadCatalog();
   };
 
-  const listThreads = async (peer, completion = false, query) => {
-    const threads = completion
+  const listThreads = async (peer, completion = false, query, scope = "all") => {
+    let threads = completion
       ? await completionThreadCatalog()
       : await fetchCodexThreads(app, { includeArchived: true, sortDirection: "asc" });
+    if (!completion && scope === "workspace") threads = threads.filter((thread) => threadIsInWorkspace(thread, workspace));
+    if (!completion && scope === "session") threads = threads.filter((thread) => knownThreads.has(thread.id));
     const normalizedQuery = completion && typeof query === "string" ? normalizeThreadSelectorText(query).toLowerCase() : "";
     const matchingThreads = completion && normalizedQuery
       ? threads.filter((thread) => thread.id.toLowerCase().startsWith(normalizedQuery) || threadSelectorLabel(thread).toLowerCase().includes(normalizedQuery))
@@ -2969,6 +3247,7 @@ async function serveBroker(options) {
         }
       }
       run.threadId = threadId;
+      knownThreads.add(threadId);
       const before = createdThread ? undefined : await (async () => {
         try {
           const response = await readThreadWithRetry(app, { threadId, includeTurns: true });
@@ -3136,10 +3415,15 @@ async function serveBroker(options) {
     let peer;
     peer = new JsonLinePeer(socket, async (message) => {
       if (message.version !== BROKER_VERSION) { peer.send({ type: "error", code: "VERSION", exitCode: 2, message: "unsupported broker protocol version" }); return peer.close(); }
-      if (message.type === "status") { peer.send({ type: "status", ready: appHealthy, pid: process.pid, instanceId, socketPath, active: Boolean(active), experimentalApi: options.experimentalApi, capabilities: BROKER_CAPABILITIES }); return peer.close(); }
+      if (message.type === "status") { peer.send({ type: "status", ready: appHealthy, pid: process.pid, instanceId, socketPath, active: Boolean(active), codexRuntime: runtime, experimentalApi: options.experimentalApi, capabilities: BROKER_CAPABILITIES }); return peer.close(); }
+      if (retiring) { peer.send({ type: "error", code: "RESTARTING", exitCode: 75, message: "broker is restarting; prompt was not submitted" }); return peer.close(); }
       if (message.type === "threads") {
-        try { await listThreads(peer, message.completion === true, message.query); }
-        catch (error) { peer.send({ type: "error", code: "THREAD_LIST_FAILED", exitCode: error.exitCode ?? 2, message: error.message }); }
+        if (message.scope !== undefined && !THREAD_LIST_SCOPES.includes(message.scope)) {
+          peer.send({ type: "error", code: "THREAD_SCOPE", exitCode: 2, message: "thread scope must be all, workspace, or session" });
+        } else {
+          try { await listThreads(peer, message.completion === true, message.query, message.scope); }
+          catch (error) { peer.send({ type: "error", code: "THREAD_LIST_FAILED", exitCode: error.exitCode ?? 2, message: error.message }); }
+        }
         return peer.close();
       }
       if (message.type === "thread-info") {
@@ -3166,6 +3450,7 @@ async function serveBroker(options) {
           const threadStartParams = { ...(message.threadParams ?? {}), cwd: workspace, ephemeral: false };
           if (Object.hasOwn(message, "model")) threadStartParams.model = message.model;
           const response = await app.request("thread/start", threadStartParams);
+          knownThreads.add(response.thread.id);
           invalidateCompletionThreadCatalog();
           peer.send({ type: "thread-created", thread: response.thread, instanceId });
         } catch (error) {
@@ -3175,12 +3460,14 @@ async function serveBroker(options) {
       }
       if (message.type === "stop") {
         if (message.instanceId !== instanceId) { peer.send({ type: "error", code: "INSTANCE", exitCode: 2, message: "broker instance mismatch" }); return peer.close(); }
+        if (message.idleOnly && active) { peer.send({ type: "error", code: "BUSY", exitCode: 75, message: "broker is busy" }); return peer.close(); }
+        retiring = true;
         peer.send({ type: "stopped" }); peer.close(); setTimeout(() => cleanup().then(() => process.exit(0)), 20); return;
       }
       if (message.type === "approval-response") {
         if (!active || active.peer !== peer || active.pendingApproval?.requestId !== message.requestId) return peer.send({ type: "error", code: "APPROVAL_ID", exitCode: 2, message: "approval response does not match the active request" });
         const decision = ["accept", "decline", "acceptForSession"].includes(message.decision) ? message.decision : "decline";
-        active.pendingApproval.resolve(decision); return;
+        active.pendingApproval.resolve({ decision, content: message.content }); return;
       }
       if (message.type === "user-input-response") {
         if (!active || active.peer !== peer || active.pendingUserInput?.requestId !== message.requestId) return peer.send({ type: "error", code: "USER_INPUT_ID", exitCode: 2, message: "user-input response does not match the active request" });
@@ -3210,7 +3497,7 @@ async function serveBroker(options) {
   if (!namedPipe) await mkdir(path.dirname(socketPath), { recursive: true, mode: 0o700 });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
   if (!namedPipe) await chmod(socketPath, 0o600);
-  const metadata = { version: BROKER_VERSION, pid: process.pid, instanceId, socketPath, cwd: workspace, experimentalApi: options.experimentalApi, startedAt: new Date().toISOString() };
+  const metadata = { version: BROKER_VERSION, codexRuntime: runtime, pid: process.pid, instanceId, socketPath, cwd: workspace, experimentalApi: options.experimentalApi, startedAt: new Date().toISOString() };
   await writeFile(pidPath, `${JSON.stringify(metadata, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   const signal = () => cleanup().then(() => process.exit(0));
   process.once("SIGTERM", signal);
@@ -3227,8 +3514,12 @@ async function serveBroker(options) {
 
 async function runBrokerClient(options, prompt, promptParts, savedState) {
   const { socketPath, pidPath } = resolveBrokerPaths(options);
-  const status = await probeBroker(socketPath);
+  let status = await probeBroker(socketPath);
   if (!status) throw await brokerErrorWithDiagnostics(`broker is not running; start it with: node ${process.argv[1]} --broker start`, pidPath, options.diagnostics);
+  const previousInstanceId = status.instanceId;
+  status = await refreshBrokerRuntime(options, status);
+  // An active turn may have committed a new saved selection while we waited.
+  if (status.instanceId !== previousInstanceId) savedState = await readSavedState(options.state);
   if (options.experimentalApi && !status.experimentalApi) throw new Error("broker was not started with --experimental-api; stop it and restart with: --broker start --experimental-api");
   if (options.agenticErrorCode && !status.capabilities?.includes("agentic-result-v1")) {
     throw new Error("running broker does not support --agentic-error-code; restart it with: codex-cli --broker stop && codex-cli --broker start");
@@ -3251,6 +3542,12 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
   }
   if (options.threadSwitchExplicit && options.threadSetName !== undefined && !status.capabilities?.includes("turn-commit-ack-v1")) {
     throw new Error("running broker cannot preserve a completed --thread-switch across a label failure; restart it with: codex-cli --broker stop && codex-cli --broker start");
+  }
+  if (!status.capabilities?.includes("all-approvals-v1")) {
+    throw new Error("broker does not support all approval types; run `hiai stop` and retry to start the updated broker");
+  }
+  if (Object.values(APPROVAL_CATEGORIES).some((key) => options[key] !== "inherit") && !status.capabilities?.includes("approval-categories-v1")) {
+    throw new Error("running broker does not support approval categories; run `hiai stop` and retry");
   }
   const crash = await readProcedureCrash(options.state);
   const brokerRestarted = savedState.transport !== "broker" ||
@@ -3279,7 +3576,7 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
   }
   return new Promise((resolve, reject) => {
     const socket = net.createConnection(socketPath);
-    const progress = new ProgressSpinner(options.progress && stderr.isTTY && !options.json);
+    const progress = new ProgressSpinner(options.progress && stdout.isTTY && stderr.isTTY && !options.json);
     const renderer = createHumanRenderer(options, progress);
     const procedure = { threadId: options.thread, startedAt: new Date().toISOString(), prompt };
     let procedureWrite = Promise.resolve();
@@ -3301,6 +3598,7 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
       if (finished) return;
       finished = true;
       progress.stop();
+      renderer.finish();
       socket.destroy();
       if (error) reject(error); else resolve();
     };
@@ -3383,6 +3681,7 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
         threadParams: options.threadParams,
         turnParams: options.turnParams,
         approval: options.approval,
+        ...Object.fromEntries(Object.values(APPROVAL_CATEGORIES).map((key) => [key, options[key]])),
         approvalLog: options.approvalLog,
         interactive: options.interactive,
         interruptPending: options.interruptPending,
@@ -3419,19 +3718,22 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
       }
       else if (message.type === "debug") { progress.stop(); stderr.write(`codex-cli: debug: ${message.message}\n`); }
       else if (message.type === "config-warning") { progress.stop(); stderr.write(`codex-cli: warning: ${message.warning}\n`); progress.start(); }
+      else if (message.type === "warning") {
+        progress.stop();
+        if (options.json) stdout.write(`${JSON.stringify({ method: "warning", params: { message: message.message } })}\n`);
+        else stderr.write(`codex-cli: warning: ${message.message}\n`);
+      }
       else if (message.type === "event") stdout.write(`${JSON.stringify(message.event)}\n`);
       else if (message.type === "approval-handled") {
         progress.stop();
-        if (options.json) stdout.write(`${JSON.stringify({ method: "item/commandExecution/requestApproval", params: { command: message.command, reason: message.reason, decision: message.decision } })}\n`);
+        if (options.json) stdout.write(`${JSON.stringify({ method: message.method ?? "item/commandExecution/requestApproval", params: { category: message.category, policy: message.policy, command: message.command, reason: message.reason, decision: message.decision } })}\n`);
         else stderr.write(`codex-cli: approval requested for ${message.command ?? "command"}; ${message.decision}\n`);
       }
       else if (message.type === "approval") {
         progress.stop();
         if (!options.interactive || !stdin.isTTY) return sendBrokerMessage(socket, { type: "approval-response", requestId: message.requestId, decision: "decline" });
-        const terminal = createInterface({ input: stdin, output: stderr });
-        let answer;
-        try { answer = await terminal.question(`codex-cli: approve ${message.command ?? "this command"}? [y/N] `); } finally { terminal.close(); }
-        sendBrokerMessage(socket, { type: "approval-response", requestId: message.requestId, decision: /^y(es)?$/i.test(answer.trim()) ? "accept" : "decline" });
+        const answer = await terminalApproval(message.request ?? { method: "item/commandExecution/requestApproval", params: { command: message.command } });
+        sendBrokerMessage(socket, { type: "approval-response", requestId: message.requestId, ...answer });
       } else if (message.type === "user-input") {
         progress.stop();
         if (!options.interactive || !stdin.isTTY) return sendBrokerMessage(socket, { type: "user-input-response", requestId: message.requestId, answers: {} });
@@ -3460,7 +3762,8 @@ async function runBrokerClient(options, prompt, promptParts, savedState) {
           await persistThreadSwitch(message.threadId);
           await recordProcedureEvent({ type: "turn-completed", threadId: procedure.threadId, finalMessage: message.finalMessage ?? null });
           if (options.recoverCrash) await markProcedureRecovered(options.state, procedure.threadId);
-          if (options.agenticErrorCode) emitAgenticResult(options, message.finalMessage);
+          renderer.finish();
+          if (options.agenticErrorCode) emitAgenticResult(message.finalMessage);
           else if (!options.json) stdout.write("\n\n");
           finish();
         } catch (error) {
@@ -3523,6 +3826,13 @@ async function main() {
     rejectManagedParams("--thread-params", options.threadParams, ["cwd"]);
     rejectManagedParams("--turn-params", options.turnParams, ["threadId", "cwd", "input", ...(options.agenticErrorCode ? ["outputSchema"] : [])]);
   } catch (error) { fail(error.message); return; }
+  // Repository defaults for thread/start belong to the next created thread.
+  // They must not turn an ordinary follow-up on a saved thread into an invalid
+  // request. Explicit --thread-params and --config-json remain new-only.
+  if (!options.new && options.threadParamsConfigured && options.threadParamSources.length === 0 && !options.configJson) {
+    options.threadParams = {};
+    options.threadParamsSpecified = false;
+  }
   if (options.showConfig) { stdout.write(`${JSON.stringify(resolvedConfiguration(options, options.showConfig), null, 2)}\n`); return; }
   emitConfigurationDebug(options);
   await validateWorkspace(options.cwd);
@@ -3540,6 +3850,7 @@ async function main() {
     fail(`--broker ${options.brokerAction} cannot be combined with a prompt, --stdin, --new, --thread, --thread-switch, --thread-set-name, or --current-thread`);
     return;
   }
+  if (options.threadsScope !== "all" && options.brokerAction !== "threads") { fail("--threads-scope requires --broker threads"); return; }
   if (options.brokerAction === "start") { showWelcomeBanner(options, stderr, true); await startBroker(options); return; }
   if (options.brokerAction === "status") { await statusBroker(options); return; }
   if (options.brokerAction === "stop") { await stopBroker(options); return; }
@@ -3644,7 +3955,7 @@ async function main() {
 
   showWelcomeBanner(options);
   if (options.broker) {
-    if (options.brokerImplicit) await startBroker(options);
+    await ensurePromptBroker(options);
     await runBrokerClient(options, prompt, promptParts, savedState);
     return;
   }
@@ -3669,7 +3980,7 @@ async function main() {
   let lastTurnError;
   let terminalTurnError;
   let terminalTurnRequiresInterrupt = false;
-  const progress = new ProgressSpinner(options.progress && stderr.isTTY && !options.json);
+  const progress = new ProgressSpinner(options.progress && stdout.isTTY && stderr.isTTY && !options.json);
   const renderer = createHumanRenderer(options, progress);
   const socketPath = options.socket ?? path.join(defaultCodexHome(), "app-server-control", "app-server-control.sock");
   const onEvent = (event) => {
@@ -3823,7 +4134,9 @@ async function main() {
         if (turn?.status === "completed") {
           if (!options.direct && options.threadSwitchExplicit) await saveThread(options.state, threadId, options.clearModel ? undefined : options.model);
           for (const item of turn.items ?? []) renderer.item(item, "completed");
-          if (options.agenticErrorCode) emitAgenticResult(options, finalAgentMessage(turn));
+          progress.stop();
+          renderer.finish();
+          if (options.agenticErrorCode) emitAgenticResult(finalAgentMessage(turn));
           break;
         }
         if (turn?.status === "failed") {
@@ -3864,6 +4177,7 @@ async function main() {
   } finally {
     await cleanupTemporaryAttachments([...temporaryAttachments]);
     progress.stop();
+    renderer.finish();
     client.close();
   }
 }
@@ -3876,4 +4190,4 @@ if (process.argv[1] && entryPath(fileURLToPath(import.meta.url)) === entryPath(p
   main().catch((error) => fail(error.message, error.exitCode));
 }
 
-export { JsonRpcClient, ProgressSpinner, StdioJsonRpcClient, approvalResult, classifyCodexError, createHumanRenderer, debug, declinedServerRequestResult, finalAgentMessage, formatThreadItem, isElicitationRequest, logApproval, parseAgenticResult, parseArgs, promptWithAgenticResultContract, resolveImplicitBrokerWorkspace, serverRequestResult, showWelcomeBanner, userInputResult };
+export { approvalCategory, approvalPolicy, JsonRpcClient, ProgressSpinner, StdioJsonRpcClient, approvalResult, classifyCodexError, createHumanRenderer, debug, declinedServerRequestResult, finalAgentMessage, formatThreadItem, isElicitationRequest, logApproval, parseAgenticResult, parseArgs, promptWithAgenticResultContract, resolveImplicitBrokerWorkspace, serverRequestResult, showWelcomeBanner, userInputResult };

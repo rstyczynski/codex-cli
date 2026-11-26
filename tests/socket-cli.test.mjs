@@ -350,7 +350,8 @@ test("socket mode applies the agentic result contract", async (t) => {
 
   let result = await invokeCli(workspace, ["--socket", socketPath, "--new", "--agentic-error-code", "agentic achieved"]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "socket goal complete\n");
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "socket goal complete");
   const agenticTurn = server.requests.find((request) => request.method === "turn/start");
   assert.equal(agenticTurn.params.outputSchema.properties.goal_achieved.type, "boolean");
   assert.equal(agenticTurn.params.outputSchema.additionalProperties, false);
@@ -359,7 +360,7 @@ test("socket mode applies the agentic result contract", async (t) => {
   assert.equal(result.status, 1, result.stderr);
   const agenticEvents = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
   assert.ok(agenticEvents.length > 1, "agentic JSON mode should preserve interim protocol events");
-  assert.deepEqual(agenticEvents.at(-1), {
+  assert.deepEqual(JSON.parse(result.stderr.trim().split("\n").at(-1)), {
     goal_achieved: false,
     agentic_exit_code: 1,
     summary: "socket goal incomplete",

@@ -25,22 +25,23 @@ Agentic exit-code rules, evaluated in this order:
 __PROMPT
 )
 
+# Keep regular assistant messages live on stdout and final JSON on stderr.
 # Capture nonzero agent outcomes explicitly so `set -e` does not exit early.
-if summary=$(codex-cli --broker --new --timeout 120 \
-  --agentic-error-code --prompt "$prompt"); then
+if codex-cli --broker --new --timeout 120 \
+  --agentic-error-code --prompt "$prompt"; then
   status=0
 else
   status=$?
 fi
 
 if (( status >= 16 )); then
-  printf 'codex-cli system failure (%d): %s\n' "$status" "$summary" >&2
+  printf 'codex-cli system failure (%d)\n' "$status" >&2
 elif (( status == 0 )); then
-  printf 'test script found: %s\n' "$summary"
+  printf 'test script found\n'
 elif (( status == 2 )); then
-  printf 'package found, but no test script: %s\n' "$summary"
+  printf 'package found, but no test script\n'
 else
-  printf 'goal not achieved (%d): %s\n' "$status" "$summary" >&2
+  printf 'goal not achieved (%d)\n' "$status" >&2
 fi
 
 exit "$status"

@@ -110,6 +110,20 @@ test("generated Bash completion is valid and embeds safely quoted executable pat
   assert.deepEqual(completed.replies, ["fake-default", "fake-fast"]);
 });
 
+test("macOS Bash completion ignores a missing COMP_CWORD context", () => {
+  const result = spawnSync("/bin/bash", ["--noprofile", "--norc", "-c", [
+    `eval "$(${sourceCommand()})"`,
+    "COMP_WORDS=(hiai --thread-switch)",
+    "unset COMP_CWORD",
+    "COMPREPLY=(sentinel)",
+    "_codex_cli_complete",
+    "printf '%s\\n' \"${#COMPREPLY[@]}\"",
+  ].join("\n")], { encoding: "utf8", timeout: 10000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.equal(result.stdout, "0\n");
+});
+
 test("real Bash Readline completes shared-prefix and shell-metacharacter labels without filesystem fallback", (t) => {
   const expectProbe = spawnSync("expect", ["-v"], { encoding: "utf8" });
   if (expectProbe.error?.code === "ENOENT") return t.skip("Expect is not installed");
@@ -334,8 +348,9 @@ test("generated hiai fallback selects broker agentic mode", () => {
 test("option-name completion covers every public flag and both Bash-completion spellings", () => {
   const expected = [
     "--socket", "--direct", "--broker", "--broker-socket", "--prompt", "--image", "--config", "--show-config", "--config-json",
-    "--thread-params", "--turn-params", "--thread", "--thread-switch", "--thread-set-name", "--new", "--state", "--current-thread", "--model",
+    "--thread-params", "--turn-params", "--thread", "--thread-switch", "--thread-set-name", "--threads-scope", "--new", "--state", "--current-thread", "--model",
     "--clear-model", "--start-daemon", "--cwd", "--timeout", "--approval", "--approval-log",
+    "--approval-command", "--approval-file", "--approval-permissions", "--approval-mcp",
     "--experimental-api", "--interactive", "--repl", "--interrupt-pending", "--verbosity", "--progress", "--debug", "--diagnostics", "--agentic-error-code", "--json",
     "--stdin", "--codex", "--bash_completion", "--bash-completion", "--help", "-h", "--interim", "--version",
   ];
@@ -349,7 +364,7 @@ test("option-name completion covers every public flag and both Bash-completion s
   for (const command of ["cdx", "hiai"]) {
     const commandResult = completion([command, "--thr"]);
     assert.equal(commandResult.status, 0, commandResult.stderr);
-    assert.deepEqual(commandResult.replies, ["--thread-params", "--thread", "--thread-switch", "--thread-set-name"]);
+    assert.deepEqual(commandResult.replies, ["--thread-params", "--thread", "--thread-switch", "--thread-set-name", "--threads-scope"]);
   }
 
   const hiaiAction = completion(["hiai", "st"]);
@@ -524,6 +539,9 @@ test("thread completion reads available IDs from an existing broker", async (t) 
   completed = completion(["codex-cli", "--cwd", workspace, "--broker-socket", missingSocketPath, "--thread", "thread-"]);
   assert.equal(completed.status, 0, completed.stderr);
   assert.deepEqual(completed.replies, []);
+  const hiaiMissing = completion(["hiai", "--cwd", workspace, "--broker-socket", missingSocketPath, "--thread", "thread-"]);
+  assert.equal(hiaiMissing.status, 0, hiaiMissing.stderr);
+  assert.deepEqual(hiaiMissing.replies, []);
   await assert.rejects(access(missingSocketPath), { code: "ENOENT" }, "completion must not start a missing broker");
   await assert.rejects(access(path.join(workspace, "missing.pid")), { code: "ENOENT" }, "completion must not create broker metadata");
 });
@@ -754,6 +772,10 @@ test("enumerated values and broker option context complete precisely", () => {
   const cases = [
     { words: ["codex-cli", "--approval", "a"], expected: ["accept", "accept-for-session"] },
     { words: ["codex-cli", "--approval", "d"], expected: ["decline"] },
+    ...["command", "file", "permissions", "mcp"].flatMap((category) => [
+      { words: ["codex-cli", `--approval-${category}`, "i"], expected: ["inherit"] },
+      { words: ["codex-cli", `--approval-${category}`, "a"], expected: ["accept", "accept-for-session"] },
+    ]),
     { words: ["codex-cli", "--verbosity", "m"], expected: ["medium"] },
     { words: ["codex-cli", "--verbosity", "h"], expected: ["high"] },
     { words: ["codex-cli", "--interim", "f"], expected: ["false"] },
@@ -765,7 +787,8 @@ test("enumerated values and broker option context complete precisely", () => {
     { words: ["codex-cli", "--show-config", "--con"], expected: ["--config", "--config-json"] },
     { words: ["codex-cli", "--broker", "s"], expected: ["start", "status", "stop"] },
     { words: ["codex-cli", "--broker", "t"], expected: ["threads", "true"] },
-    { words: ["codex-cli", "--broker", "--thr"], expected: ["--thread-params", "--thread", "--thread-switch", "--thread-set-name"] },
+    { words: ["codex-cli", "--threads-scope", "w"], expected: ["workspace"] },
+    { words: ["codex-cli", "--broker", "--thr"], expected: ["--thread-params", "--thread", "--thread-switch", "--thread-set-name", "--threads-scope"] },
     { words: ["codex-cli", "--broker", "start", "--cle"], expected: ["--clear-model"] },
   ];
 

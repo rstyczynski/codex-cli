@@ -1,5 +1,7 @@
 # codex-cli
 
+Current version: **1.2.1**. See the [changelog](CHANGELOG.md#121) for release notes.
+
 `codex-cli` is a handy client for the local Codex app-server. It sends prompts to Codex threads, streams responses, handles approvals and structured user input in the terminal, and maps validated agentic outcomes to process exit codes for reliable shell automation.
 
 ## Table of contents
@@ -104,13 +106,24 @@ The `hiai` launcher selects broker mode and agentic exit-code mode
 automatically, so these commands are equivalent:
 
 ```bash
-hiai --new "Summarize the current Git status"
-codex-cli --broker --agentic-error-code --new "Summarize the current Git status"
+hiai "Summarize the current Git status"
+codex-cli --broker --agentic-error-code "Summarize the current Git status"
 ```
 
 ```bash
 ./examples/broker-mode.sh
 ```
+
+A prompt starts the workspace broker automatically when it is missing. This
+applies to `hiai` and `codex-cli --broker`, including positional prompts,
+`--prompt`, and `--stdin`. `hiai start` is optional when you want to start the
+broker ahead of time. After `hiai stop`, the next prompt starts it again and
+rejoins the saved conversation.
+
+`status`, `stop`, thread listing/lookup, and shell completion never auto-start
+a missing broker. Invalid prompts and image attachments fail before startup.
+Concurrent first prompts share one broker startup; the usual one-active-turn
+busy policy still applies. Startup waiting is bounded by `--timeout`.
 
 The first prompt automatically creates a thread. The selected thread is saved in `.codex-cli/codex-cli.json`, so later broker invocations continue it without requiring `--thread` or `--new`. When `--cwd` is not supplied, broker mode resolves this directory to the Git worktree root; outside a Git worktree it uses `~/.codex-cli`. This gives every repository one stable broker regardless of the subdirectory from which `hiai` is run.
 
@@ -121,17 +134,37 @@ One broker serves one workspace and permits one active turn at a time. A second 
 You can run independent brokers at the same time. Each Git repository gets one implicit broker, a shell outside Git uses the home broker, and `--cwd` creates or selects a broker for a specific directory. Commands run from any subdirectory of the same repository use the same repository broker.
 
 ```bash
-# From any directory in a repository: <git-root>/.codex-cli/
-hiai --broker start
+# Optional ahead-of-time startup from a repository: <git-root>/.codex-cli/
+hiai start
 
 # From outside a repository: ~/.codex-cli/
-(cd "$HOME" && hiai --broker start)
+(cd "$HOME" && hiai start)
 
 # An explicitly selected workspace: /path/to/other-workspace/.codex-cli/
 codex-cli --cwd /path/to/other-workspace --broker start
 ```
 
 Use the same directory context (or the same `--cwd`) for `status`, `threads`, and `stop`. These brokers are independent: they have separate sockets, selected threads, and one active-turn limit each.
+
+The broker records the resolved Codex executable, version, and binary fingerprint.
+Before a prompt or `--broker start`, the client checks the configured executable
+again. Unchanged fingerprints reuse the recorded version to avoid spawning a
+version-check subprocess on every prompt. A changed fingerprint triggers a fresh
+`--version` probe. When it changes (including an updated symlink), the client waits for the
+broker's active turn to finish, restarts the broker, and rejoins the same saved
+thread. It does not replay the previous prompt or interrupt active work. The
+current invocation's model and reasoning settings still apply. No executable is
+downloaded or selected automatically; `--codex` and configuration select it.
+
+Waiting is bounded by `--timeout`; an upgrade blocked by active work exits with
+busy code `75` without submitting the new prompt. Retry after the active turn
+finishes. Concurrent upgrade callers serialize the restart. `--broker status`
+reports `codexRuntime`, also retained in broker metadata. Legacy brokers without
+the idle-restart capability require one manual stop/start when idle. A failed
+version probe leaves the running broker untouched and fails before submission.
+A crashed startup or upgrade client may leave a `.start-lock` or `.restart-lock`
+next to the broker PID file; remove it only after confirming no startup or
+upgrade client is running.
 
 The selected thread is durable workspace state. After a broker restart, the
 next implicit prompt rejoins it; the CLI never silently replaces it with a new
@@ -209,12 +242,11 @@ saved selection remains unchanged:
 
 ### Conversation recovery
 
-If a broker or app-server restart occurs, start the broker and send the next
-prompt normally. `codex-cli` reads `.codex-cli/codex-cli.json` and rejoins its
-saved `threadId` automatically:
+After a broker or app-server restart, send the next prompt normally. A missing
+broker starts automatically; `codex-cli` reads `.codex-cli/codex-cli.json` and
+rejoins its saved `threadId`:
 
 ```bash
-hiai start
 hiai "Continue our previous conversation."
 ```
 
@@ -284,6 +316,16 @@ is also available. Its `TITLE` column shows the full normalized selector label
 used by label matching: the native name when present, otherwise the preview. A
 thread ID may be passed explicitly for strict selection.
 
+Use `--threads-scope` to narrow the listing without changing the default:
+
+```bash
+hiai threads --threads-scope all        # every locally visible Codex thread
+hiai threads --threads-scope workspace  # this broker workspace and its subdirectories
+hiai threads --threads-scope session    # threads created or used since this broker started
+```
+
+`session` is intentionally ephemeral: it resets when the broker restarts.
+
 ```bash
 ./examples/threads.sh
 ```
@@ -295,11 +337,55 @@ starting a fresh thread.
 
 ### Approvals and user input
 
+Approval policies can be configured by protocol category:
+
+| Category | CLI option | JSON configuration key |
+| --- | --- | --- |
+| Command execution | `--approval-command` | `approvalCommand` |
+| File changes | `--approval-file` | `approvalFile` |
+| Additional permissions | `--approval-permissions` | `approvalPermissions` |
+| MCP/browser consent | `--approval-mcp` | `approvalMcp` |
+
+Each accepts `inherit` (default), `decline`, `accept`, or `accept-for-session`.
+An explicit category policy overrides the global `--approval` fallback,
+regardless of option order or the global setting's source. Use `inherit` to
+reset a category override from configuration. Within each setting, CLI wins
+over environment and layered JSON configuration. `--interactive` continues to
+prompt instead of applying automatic decisions.
+
+For example, accept browser consent while declining other approval categories:
+
+```bash
+hiai --new --approval decline --approval-mcp accept "Open time.com in the browser"
+```
+
+Equivalent `.codex-cli/config.json` settings:
+
+```json
+{
+  "approval": "decline",
+  "approvalMcp": "accept"
+}
+```
+
+Environment variables use the same names as the flags, for example
+`CDXCLI_APPROVAL_MCP=accept`. Category settings appear in `--show-config` and
+`--debug`; audit logs record category, effective policy, and actual decision.
+Legacy approvals map to command/file; unknown approval families use the global
+fallback. These categories describe protocol types: an MCP call can itself
+change data, and is not necessarily read-only.
+
 Approval requests default to `decline` so automation does not accidentally
-authorize a command or file change. Every app-server request whose method ends
-in `/requestApproval` uses the chosen policy; MCP elicitation requests receive
-the protocol-specific decline response, and unsupported non-approval requests
-remain denied. The example demonstrates an approval audit log and, when a
+authorize an action. `--approval accept` and `accept-for-session` cover command
+and file approvals, additional permission grants, legacy approvals, and MCP
+elicitations (including browser access). Each receives its protocol-specific
+response; session scope is used where the protocol supports it. MCP consent
+forms with no required data or explicit approval fields can be accepted
+automatically. Forms requiring other data can be answered as JSON with
+`--interactive`; device verification still requires the Codex UI. URL-mode
+acceptance acknowledges the request but does not complete external sign-in.
+Unsupported non-approval requests remain denied. After upgrading, run
+`hiai stop` once so the next invocation starts the updated broker. The example demonstrates an approval audit log and, when a
 terminal is attached, structured user input. It uses `hiai` without an explicit
 `--broker`, validating the broker-first launcher, and `sudo -n` so the command
 cannot block waiting for a password.
@@ -417,7 +503,9 @@ prompt reports the active turn instead of changing it; wait for it or explicitly
 interrupt it.
 
 Use `--debug` to show connection details, events, approval callbacks, and turn
-status on standard error.
+status on standard error. On an interactive terminal, `--progress` (enabled by
+default) animates a small waiting spinner even while Codex is quiet; it is a
+waiting indicator, not a claim that a model step completed.
 
 Every Codex error notification is written to standard error as it arrives, including errors that Codex plans to retry. The diagnostic includes the app-server message, additional details, Codex error kind, and upstream HTTP status when supplied. Errors are classified for the current turn using these rules:
 
@@ -442,6 +530,12 @@ example uses the committed JSON files in `examples/`:
 
 The first implicit broker prompt also creates a thread, so it may use `--config-json` or `--thread-params` without a redundant `--new`.
 
+If Codex reports that a selected model requires a newer version, this client
+adds the exact recovery step to the error: run `codex update`, stop the old
+broker with `hiai stop`, then rerun the command. The broker embeds one
+app-server process, so updating the binary alone does not replace an already
+running broker.
+
 #### Raw app-server parameters
 
 `--thread-params` supplies a JSON object to `thread/start`; `--turn-params` supplies one to `turn/start`. Values can be inline or loaded from `@FILE`; the options may be repeated and are shallow-merged from left to right.
@@ -456,7 +550,13 @@ codex-cli --broker --new \
   --prompt "Apply the requested fix and run the focused tests."
 ```
 
-Thread parameters and `--config-json` apply only while creating a thread. `--model` takes precedence over a raw `model` field. The utility owns `cwd`, `threadId`, and `input`; do not provide these inside raw parameter objects.
+Thread parameters and `--config-json` apply only while creating a thread. A
+`threadParams` default in `.codex-cli/config.json` is retained for the next new
+thread and ignored for ordinary follow-ups, so it does not block use of saved
+threads. Explicit `--thread-params` and `--config-json` are rejected for existing-thread
+follow-ups; use `--new` to create a thread for those values.
+`--model` takes precedence over a raw `model` field. The utility owns `cwd`,
+`threadId`, and `input`; do not provide these inside raw parameter objects.
 
 With `--agentic-error-code`, the utility also owns `turn/start.outputSchema`; do not set `outputSchema` through `--turn-params` in that mode.
 
@@ -505,13 +605,33 @@ Exit allocation in this mode is:
 - `2-12`, `14-15`: caller-defined prompt outcomes that may accompany either goal state; `13` is reserved and rejected.
 - `16+`: wrapper or system failures. Generic low-number failures are promoted to `70`; invalid or missing result contracts use `72`. Existing operational statuses such as broker busy (`75`), timeout (`124`), and interrupted turn (`130`) retain their meanings.
 
-Normal output is the result's `summary` followed by a newline. With `--json`,
-standard output is exactly one validated object containing `goal_achieved`,
-`agentic_exit_code`, `summary`, and `reason`.
+Regular assistant messages stream live to standard output. The validated final
+agentic result is written as one JSON line to standard error, containing
+`goal_achieved`, `agentic_exit_code`, `summary`, and `reason`. The process exit
+status remains the validated `agentic_exit_code`. Standard error also carries
+operational diagnostics; the final result is its last line on success or a
+valid agentic outcome. Invalid contracts and system failures produce an error
+instead of a validated result.
+
+To display and save regular messages while keeping the final result visible:
+
+```bash
+set -o pipefail
+hiai "your task" | tee session.log
+```
+
+With `--json`, standard output contains raw app-server events; the validated
+final result still goes to standard error.
 
 System failures take precedence and do not attempt to parse or honor an agentic result. The shell exposes process statuses in the range `0-255`; this CLI does not assign new meanings to `126-127` or signal-style statuses `128-255`.
 
 ### Input and output
+
+Version 1.2.1 fixes progress messages being erased by spinner redraws. With
+`hiai`, regular assistant messages go to stdout and the validated final JSON
+goes to stderr; the agentic exit code is preserved. Use `codex-cli --version`,
+`cdx --version`, or `hiai --version` to check the installed client. An invocation
+already running keeps its loaded renderer; the fixes apply to new invocations.
 
 Use a positional prompt, `--prompt`, or `--stdin`:
 
@@ -522,14 +642,14 @@ Use a positional prompt, `--prompt`, or `--stdin`:
 Assistant messages are written to standard output. Select how much of the richer app-server item stream is rendered with `--verbosity`:
 
 - `low` (default) prints assistant messages only.
-- `medium` also prints concise reasoning summaries and plans.
-- `high` additionally prints operational activity—commands, file changes, tools, searches, and subagent actions—plus the details supplied by the app-server, including reasoning content, command output, diffs, and tool arguments/results when available.
+- `medium` also prints concise reasoning summaries, plans, and operational milestones for commands, file changes, and tool calls.
+- `high` adds the details supplied by the app-server, including reasoning content, command output, diffs, tool arguments/results, searches, and subagent actions.
 
 Rich item details, operational messages, approval decisions, and errors are written to standard error, so standard output remains suitable for consuming assistant messages. These levels control terminal rendering; they do not change the model's reasoning effort or `model_verbosity` setting.
 
-`--interim` is enabled by default and displays real assistant updates while a turn runs. At `medium` it also shows concise reasoning and plans; at `high` it includes operational activity such as commands, file changes, and tool calls. It does not invent progress. When `--agentic-error-code` is active, interim contract messages are rendered as their human-readable `summary`, never as their internal JSON object. The validated final summary is still written to standard output. Set `interim: false` through client configuration or `CDXCLI_INTERIM=false` to suppress live activity. The spinner advances only when Codex or the broker sends an event, clears before visible output, resumes after visible output when later activity is hidden, and is automatically disabled when standard error is redirected or `--json` is active.
+`--interim` is enabled by default and displays real assistant updates while a turn runs. At `medium` it also shows concise reasoning, plans, and command, file-change, or tool milestones; at `high` it includes their detailed payloads. It does not invent progress. With `hiai` or `--agentic-error-code`, ordinary assistant messages stream to standard output. Structured contract messages are held back; the validated final JSON is written once to standard error. Set `interim: false` through client configuration or `CDXCLI_INTERIM=false` to suppress live activity. The spinner animates while waiting, pauses during assistant messages, and resumes on a separate line after each message. It is disabled when either standard output or standard error is redirected (including a `tee` pipeline), or when `--json` is active, so redraws cannot erase delayed piped output.
 
-`--version` prints the installed version and exits. `--json` always emits newline-delimited raw app-server events instead of human-formatted output and is the lossless choice for scripts that need every protocol event. With `--agentic-error-code`, the validated final result is appended as the final JSON line; the option controls the process exit status, not interim output.
+`--version` prints the installed version and exits. `--json` always emits newline-delimited raw app-server events instead of human-formatted output and is the lossless choice for scripts that need every protocol event. With `--agentic-error-code`, the validated final result is written as a JSON line to standard error; raw protocol events remain on standard output.
 
 ### Image attachments
 
@@ -667,7 +787,8 @@ exposed by an app-server to the example:
 
 If the default managed socket exists but refuses a connection, its daemon has
 stopped and left a stale socket behind. Use the primary broker transport:
-`codex-cli --broker start`, then rerun with `--broker`. A workspace whose saved
+send a prompt with `hiai` or `codex-cli --broker`; a missing broker starts
+automatically. A workspace whose saved
 thread state was created by the broker selects that transport automatically for
 a plain follow-up prompt.
 
@@ -759,6 +880,9 @@ After sourcing, completion is registered for `codex-cli`, `cdx`, and `hiai`.
 When a name is not installed or present on `PATH`, the sourced code also
 supplies a shell function for it.
 
+On macOS's Bash 3.2, a malformed completion callback after an option and a
+space is ignored without printing `COMP_WORDS: bad array subscript`.
+
 ## Local files and lifecycle
 
 Broker mode creates workspace-scoped files. An implicit broker workspace is the Git root, or the user's home directory outside Git; `--cwd` selects an explicit workspace. On macOS and Linux these files are:
@@ -801,7 +925,7 @@ To use agentic exit codes with the broker, start or restart it once, then add
 already enables it. A standalone direct invocation uses
 `--direct --new --agentic-error-code`.
 
-The caller writes the task and its success conditions normally. `codex-cli` automatically adds the JSON result instructions and output schema; the caller does not need to ask Codex to return JSON. On completion, stdout contains only Codex's validated summary and the process status contains the result:
+The caller writes the task and its success conditions normally. `codex-cli` automatically adds the JSON result instructions and output schema; the caller does not need to ask Codex to return JSON. Regular assistant messages stream to stdout; on completion, stderr receives the validated final JSON and the process status contains the result:
 
 - `0`: default code for goal achieved.
 - `1`: default code for goal not achieved; it may also be an explicitly defined failing outcome after a completed check.
@@ -811,9 +935,9 @@ The caller writes the task and its success conditions normally. `codex-cli` auto
 
 To select a custom status, put an explicit mapping in the prompt. When multiple
 rules could match, specify their order. Capture nonzero agentic results before
-`set -e` can terminate the script, and handle system statuses separately. Add
-`--json` when the caller needs all validated fields instead of only the
-summary. See [Control the exit code from the prompt](#control-the-exit-code-from-the-prompt)
+`set -e` can terminate the script, and handle system statuses separately. The
+validated fields are always available in the final JSON line on stderr. Add
+`--json` when the caller needs raw protocol events on stdout. See [Control the exit code from the prompt](#control-the-exit-code-from-the-prompt)
 for the full contract.
 
 Run `codex-cli --help` for the authoritative option list for the installed script version.

@@ -1,7 +1,7 @@
 # Codex automation with shared context
 
 For submitting prompts to an existing Codex app-server thread from a terminal,
-see [codex-cli app-server client](./codex-cli.md). The CLI client is
+see [codex-cli app-server client](./README.md). The CLI client is
 intentionally separate from the automation examples below because it preserves a
 selected interactive thread rather than starting a standalone `codex exec` run.
 
@@ -47,7 +47,10 @@ Use `codex exec` when automation needs Codex without opening the interactive UI.
 - `2-15` for meanings explicitly defined by the caller, with either goal state, except reserved code `13`;
 - `16+` for CLI, broker, app-server, timeout, interruption, or contract failures.
 
-By default stdout contains only the validated summary. Add `--json` to receive the single validated result object instead. This mode deliberately suppresses the normal assistant stream and raw JSONL event stream.
+Regular assistant progress streams to stdout. The validated final result is
+written as one JSON line to stderr alongside operational diagnostics. Add
+`--json` to receive raw protocol events on stdout; the validated result stays
+on stderr. The exit status always carries the validated agentic outcome.
 
 ### Control the code from the prompt
 
@@ -63,7 +66,7 @@ Agentic exit-code rules, evaluated in this order:
 - Use code 1 when the goal is not achieved.
 ```
 
-Use custom codes `2-12` or `14-15`; code `13` is reserved. Custom codes may accompany either goal state. For example, a successful weather lookup may return `goal_achieved: true` and code `2` to mean “rain forecast.” See the [complete prompt examples](./bin/README.md#control-the-exit-code-from-the-prompt).
+Use custom codes `2-12` or `14-15`; code `13` is reserved. Custom codes may accompany either goal state. For example, a successful weather lookup may return `goal_achieved: true` and code `2` to mean “rain forecast.” See the [complete prompt examples](./README.md#control-the-exit-code-from-the-prompt).
 
 The judgment is made by Codex, not independently proven by the wrapper. Put observable completion criteria in the prompt, especially required edits and tests:
 
@@ -73,7 +76,7 @@ set -u
 
 prompt='Update the parser to reject empty input and run npm test. The goal is achieved only if the edit is applied and npm test passes. Use agentic exit code 2 if the edit is complete but tests fail.'
 
-if summary=$(codex-cli --broker --timeout 900 --agentic-error-code "$prompt"); then
+if codex-cli --broker --timeout 900 --agentic-error-code "$prompt"; then
   status=0
 else
   status=$?
@@ -85,25 +88,37 @@ if (( status >= 16 )); then
 fi
 
 case "$status" in
-  0) printf 'completed: %s\n' "$summary" ;;
-  1) printf 'not completed: %s\n' "$summary" >&2 ;;
-  2) printf 'tests failed: %s\n' "$summary" >&2 ;;
-  *) printf 'agentic outcome %d: %s\n' "$status" "$summary" >&2 ;;
+  0) printf 'completed\n' ;;
+  1) printf 'not completed\n' >&2 ;;
+  2) printf 'tests failed\n' >&2 ;;
+  *) printf 'agentic outcome %d\n' "$status" >&2 ;;
 esac
 
 exit "$status"
 ```
 
-For structured script output:
+For structured script output, capture stderr separately. A valid agentic
+outcome ends that stream with its result JSON; system failures do not guarantee
+a result. This example uses `jq` to read the summary and keeps progress live:
 
 ```bash
-if result=$(codex-cli --broker --agentic-error-code --json \
-  "Inspect the deployment configuration. Succeed only if every required setting is present."); then
-  jq -r '.summary' <<<"$result"
+#!/usr/bin/env bash
+set -euo pipefail
+diagnostics=$(mktemp)
+trap 'rm -f "$diagnostics"' EXIT
+
+if codex-cli --broker --agentic-error-code \
+  "Inspect the deployment configuration. Succeed only if every required setting is present." \
+  2>"$diagnostics"; then
+  status=0
 else
   status=$?
-  printf 'status=%d result=%s\n' "$status" "$result" >&2
 fi
+cat "$diagnostics" >&2
+if (( status < 16 )); then
+  tail -n 1 "$diagnostics" | jq -r '.summary'
+fi
+exit "$status"
 ```
 
 ## Multi-place execution model
@@ -128,7 +143,7 @@ This keeps the automation portable while preserving context through the same con
 - In CI, avoid exposing API keys to untrusted setup or test commands. For GitHub Actions, prefer `openai/codex-action`.
 - Codex expects to run in a Git repository; use `--skip-git-repo-check` only for intentionally prepared non-Git workspaces.
 
-See also: [codex-automation-context.drawio](./codex-automation-context.drawio).
+See also: [broker lifecycle and local state](./README.md#local-files-and-lifecycle).
 
 ## Copy/paste demo
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import net from "node:net";
@@ -20,7 +20,11 @@ function invokeWithEnv(workspace, environment, ...args) {
 }
 
 function invokeAsync(workspace, ...args) {
-  const child = spawn(process.execPath, [cli, "--cwd", workspace, "--broker-socket", path.join(workspace, "broker.sock"), "--codex", fakeCodex, ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, FAKE_CODEX_TRACE: path.join(workspace, "fake-codex-trace.jsonl") } });
+  return invokeAsyncWithEnv(workspace, {}, ...args);
+}
+
+function invokeAsyncWithEnv(workspace, environment, ...args) {
+  const child = spawn(process.execPath, [cli, "--cwd", workspace, "--broker-socket", path.join(workspace, "broker.sock"), "--codex", fakeCodex, ...args], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...environment, FAKE_CODEX_TRACE: path.join(workspace, "fake-codex-trace.jsonl") } });
   return { child, done: new Promise((resolve) => {
     let stdout = ""; let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
@@ -135,7 +139,7 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
 
   let result = invoke(workspace, "--broker", "start");
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /codex-cli v1\.1\.0 — ready/);
+  assert.match(result.stderr, /codex-cli v1\.2\.1 — ready/);
   assert.match(result.stderr, /broker started/);
   assert.equal((await stat(path.join(workspace, "broker.sock"))).mode & 0o777, 0o600);
 
@@ -198,7 +202,7 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
   result = invoke(workspace, "--broker", "--approval", "accept", "--prompt", "unknown request");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /\[decline\]/);
-  assert.match(result.stderr, /approval requested for unknown; decline/);
+  assert.match(result.stderr, /unsupported app-server request item\/unknown\/requestPermission; declined/);
   result = invoke(workspace, "--broker", "--prompt", "elicitation request");
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /elicitation request \[decline\]/);
@@ -218,7 +222,7 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
 
   result = invoke(workspace, "--broker", "--prompt", "mixed messages");
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout.trim(), "progress|final");
+  assert.equal(result.stdout.trim(), "progress|\nfinal");
 
   result = invoke(workspace, "--broker", "--verbosity", "high", "--prompt", "rich items through broker");
   assert.equal(result.status, 0, result.stderr);
@@ -259,6 +263,8 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
   assert.match(result.stdout, /"ready": true/);
   assert.deepEqual(new Set(JSON.parse(result.stdout).capabilities), new Set([
     "agentic-result-v1",
+    "all-approvals-v1",
+    "approval-categories-v1",
     "image-attachments-v1",
     "prompt-attachment-actions-v1",
     "thread-selectors-v1",
@@ -266,6 +272,7 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
     "thread-label-v1",
     "turn-commit-ack-v1",
     "thread-id-action-context-v1",
+    "idle-restart-v1",
   ]));
 
   result = invoke(workspace, "--broker", "stop");
@@ -287,6 +294,37 @@ test("broker persists a thread across CLI calls and logs approvals", async (t) =
   assert.equal(result.status, 0, result.stderr);
   const stoppedResult = await stoppedRun.done;
   assert.equal(stoppedResult.status, 130, stoppedResult.stderr);
+});
+
+test("broker lists all, workspace, and current-session thread scopes", async (t) => {
+  await chmod(fakeCodex, 0o755);
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx broker thread scopes "));
+  const workspaceChild = path.join(workspace, "nested");
+  await mkdir(workspaceChild);
+  t.after(() => invoke(workspace, "--broker", "stop"));
+  const seededThreads = [
+    { id: "workspace-root", cwd: workspace, name: "Workspace root", createdAt: 1 },
+    { id: "workspace-child", cwd: workspaceChild, name: "Workspace child", createdAt: 2 },
+    { id: "other-workspace", cwd: path.join(os.tmpdir(), "other-workspace"), name: "Other workspace", createdAt: 3 },
+  ];
+
+  let result = invokeWithEnv(workspace, { FAKE_CODEX_THREADS_JSON: JSON.stringify(seededThreads) }, "--broker", "start");
+  assert.equal(result.status, 0, result.stderr);
+
+  const listedIds = (scope) => {
+    const args = ["--broker", "threads", "--json"];
+    if (scope) args.push("--threads-scope", scope);
+    const listing = invoke(workspace, ...args);
+    assert.equal(listing.status, 0, listing.stderr);
+    return listing.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line).id);
+  };
+  assert.deepEqual(listedIds(), ["workspace-root", "workspace-child", "other-workspace"]);
+  assert.deepEqual(listedIds("workspace"), ["workspace-root", "workspace-child"]);
+  assert.deepEqual(listedIds("session"), []);
+
+  result = invoke(workspace, "--broker", "--thread", "workspace-root", "session scope prompt");
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(listedIds("session"), ["workspace-root"]);
 });
 
 test("new current-thread creates and saves an empty broker thread without a turn", async (t) => {
@@ -953,6 +991,17 @@ test("thread selectors and labels reject brokers that lack their advertised capa
   assert.match(result.stderr, /cannot preserve a completed --thread-switch across a label failure/);
   assert.match(result.stderr, /broker stop.*broker start/);
   assert.equal(runRequests, 0, "the client must reject a combined switch and label when atomic commit is unsupported");
+
+  result = await invokeAsync(workspace, "--broker", "--new", "--approval", "accept", "--prompt", "consent capability").done;
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /does not support all approval types/);
+  assert.equal(runRequests, 0, "the client must not send consent requests to an older broker");
+
+  capabilities = [...capabilities, "all-approvals-v1"];
+  result = await invokeAsync(workspace, "--broker", "--new", "--approval-mcp", "accept", "--prompt", "category capability").done;
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /does not support approval categories/);
+  assert.equal(runRequests, 0, "the client must not send category policies to an older broker");
 });
 
 test("broker carries agentic outcomes without masking broker or app-server failures", async (t) => {
@@ -964,9 +1013,8 @@ test("broker carries agentic outcomes without masking broker or app-server failu
 
   result = invoke(workspace, "--broker", "--new", "--agentic-error-code", "--prompt", "agentic achieved");
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, "goal complete\n");
-  assert.match(result.stderr, /codex-cli: goal complete/);
-  assert.doesNotMatch(result.stderr, /\{"goal_achieved"/);
+  assert.equal(result.stdout, "");
+  assert.equal(JSON.parse(result.stderr.trim().split("\n").at(-1)).summary, "goal complete");
   const agenticTurn = (await readTrace(workspace)).find((message) => message.method === "turn/start" && message.params.input?.[0]?.text.includes("agentic achieved"));
   assert.equal(agenticTurn.params.outputSchema.properties.agentic_exit_code.enum.includes(13), false);
   assert.deepEqual(agenticTurn.params.outputSchema.required, ["goal_achieved", "agentic_exit_code", "summary", "reason"]);
@@ -975,7 +1023,7 @@ test("broker carries agentic outcomes without masking broker or app-server failu
   assert.equal(result.status, 1, result.stderr);
   const agenticEvents = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
   assert.ok(agenticEvents.length > 1, "agentic JSON mode should preserve interim protocol events");
-  assert.deepEqual(agenticEvents.at(-1), {
+  assert.deepEqual(JSON.parse(result.stderr.trim().split("\n").at(-1)), {
     goal_achieved: false,
     agentic_exit_code: 1,
     summary: "goal incomplete",
@@ -984,7 +1032,7 @@ test("broker carries agentic outcomes without masking broker or app-server failu
 
   result = invoke(workspace, "--broker", "--new", "--agentic-error-code", "--prompt", "agentic malformed");
   assert.equal(result.status, 72, result.stderr);
-  assert.equal(result.stdout, "");
+  assert.equal(result.stdout, "not JSON\n");
 
   result = invoke(workspace, "--broker", "--new", "--agentic-error-code", "--prompt", "interrupted reason");
   assert.equal(result.status, 130, result.stderr);
@@ -1025,6 +1073,13 @@ test("broker forwards Codex errors and fails on thread systemError", async (t) =
   assert.equal(result.status, 2, result.stderr);
   assert.equal(result.stdout, "");
   assert.match(result.stderr, /Codex definitive error: unexpected status 401 Unauthorized from \/v1\/responses — authentication required — unauthorized/);
+  assert.match(result.stderr, /Codex thread entered systemError/);
+
+  result = invoke(workspace, "--broker", "--new", "--prompt", "outdated model");
+  assert.equal(result.status, 2, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Codex definitive error: The 'gpt-6-astra' model requires a newer version of Codex/);
+  assert.match(result.stderr, /Your installed Codex CLI cannot use this model\. Run `codex update`, then restart the hiai broker \(`hiai stop`\) and rerun the command\./);
   assert.match(result.stderr, /Codex thread entered systemError/);
 
   result = invoke(workspace, "--broker", "--new", "--prompt", "terminal notification");
@@ -1153,4 +1208,147 @@ test("current broker expands prompt actions sent by a legacy client request", as
     { type: "text", text: " after", text_elements: [] },
   ]);
   assert.equal(await readFile(path.join(workspace, "clipboard-trace.log"), "utf8"), "--mime\n--text\n");
+});
+
+test("CDX-22 detects runtime versions, keeps unchanged brokers, and rejoins without replay", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx22-"));
+  const versionFile = path.join(workspace, "version");
+  const executable = path.join(workspace, "codex.mjs");
+  await writeFile(executable, await readFile(fakeCodex));
+  await chmod(executable, 0o755);
+  const environment = { CDXCLI_MODEL: "gpt-test", FAKE_CODEX_VERSION_FILE: versionFile, FAKE_CODEX_RESUME_THREADS: "1" };
+  const call = (...args) => invokeWithEnv(workspace, environment, "--codex", executable, "--broker", ...args);
+  t.after(() => call("stop"));
+  await writeFile(versionFile, "codex-cli 0.170.0");
+  assert.equal(call("start").status, 0);
+  let result = call("--model", "gpt-test", "--turn-params", '{"effort":"medium"}', "first runtime");
+  assert.equal(result.status, 0, result.stderr);
+  const before = JSON.parse(call("status").stdout);
+  assert.equal(before.codexRuntime.version, "codex-cli 0.170.0");
+  const metadata = JSON.parse(await readFile(path.join(workspace, "broker.pid"), "utf8"));
+  assert.deepEqual(metadata.codexRuntime, before.codexRuntime);
+  result = call("unchanged runtime");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(call("status").stdout).instanceId, before.instanceId);
+  await writeFile(versionFile, "codex-cli 0.171.0");
+  await writeFile(executable, (await readFile(executable, "utf8")) + "\n// updated runtime\n");
+  result = call("--turn-params", '{"effort":"medium"}', "new runtime");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /Codex runtime changed/);
+  assert.match(result.stderr, /rejoining saved thread thread-1/);
+  const after = JSON.parse(call("status").stdout);
+  assert.notEqual(after.instanceId, before.instanceId);
+  assert.equal(after.codexRuntime.version, "codex-cli 0.171.0");
+  const state = JSON.parse(await readFile(path.join(workspace, ".codex-cli/codex-cli.json"), "utf8"));
+  assert.equal(state.threadId, "thread-1");
+  assert.equal(state.model, "gpt-test");
+  const trace = await readTrace(workspace);
+  assert.equal(trace.filter((entry) => entry.method === "thread/start").length, 1);
+  assert.ok(trace.some((entry) => entry.method === "thread/resume" && entry.params.threadId === "thread-1"));
+  const turns = trace.filter((entry) => entry.method === "turn/start");
+  assert.equal(turns.length, 3);
+  assert.equal(turns.at(-1).params.effort, "medium");
+  assert.equal(turns.at(-1).params.model, "gpt-test");
+});
+
+test("CDX-22 defers busy restarts without interrupting or submitting, then restarts when idle", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx22-busy-"));
+  const versionFile = path.join(workspace, "version");
+  const executable = path.join(workspace, "codex.mjs");
+  await writeFile(executable, await readFile(fakeCodex));
+  await chmod(executable, 0o755);
+  const environment = { FAKE_CODEX_VERSION_FILE: versionFile, FAKE_CODEX_RESUME_THREADS: "1" };
+  const call = (...args) => invokeWithEnv(workspace, environment, "--codex", executable, "--broker", ...args);
+  t.after(() => call("stop"));
+  await writeFile(versionFile, "codex-cli 0.170.0");
+  assert.equal(call("start").status, 0);
+  const slow = invokeAsyncWithEnv(workspace, environment, "--codex", executable, "--broker", "--new", "--timeout", "5", "slow version change");
+  // Wait for server-side work rather than relying on a startup sleep.
+  for (let attempt = 0; ; attempt++) {
+    if (JSON.parse(call("status").stdout).active) break;
+    assert.ok(attempt < 100, "slow turn should become active");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  const before = JSON.parse(call("status").stdout);
+  await writeFile(versionFile, "codex-cli 0.171.0");
+  await writeFile(executable, (await readFile(executable, "utf8")) + "\n// updated runtime\n");
+  let result = call("--timeout", "0.05", "must not run");
+  assert.equal(result.status, 75, result.stderr);
+  assert.match(result.stderr, /restart deferred; prompt was not submitted/);
+  assert.equal(JSON.parse(call("status").stdout).instanceId, before.instanceId);
+  // A second caller waits through completion and performs the idle restart.
+  result = call("--timeout", "5", "after busy runtime");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal((await slow.done).status, 0);
+  assert.match(result.stderr, /rejoining saved thread thread-1/);
+  const trace = await readTrace(workspace);
+  assert.equal(trace.filter((entry) => entry.method === "turn/interrupt").length, 0);
+  assert.equal(trace.filter((entry) => entry.method === "turn/start").length, 2);
+  assert.ok(!trace.some((entry) => entry.params?.input?.[0]?.text === "must not run"));
+});
+
+test("CDX-22 detects executable replacement even when version text is unchanged", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx22-binary-"));
+  const executable = path.join(workspace, "codex");
+  await writeFile(executable, await readFile(fakeCodex));
+  await chmod(executable, 0o755);
+  const call = (...args) => invoke(workspace, "--codex", executable, "--broker", ...args);
+  t.after(() => call("stop"));
+  assert.equal(call("start").status, 0);
+  const before = JSON.parse(call("status").stdout);
+  await writeFile(executable, (await readFile(executable, "utf8")) + "\n// replacement\n");
+  const result = call("start");
+  assert.equal(result.status, 0, result.stderr);
+  const after = JSON.parse(call("status").stdout);
+  assert.notEqual(after.instanceId, before.instanceId);
+  assert.equal(after.codexRuntime.version, before.codexRuntime.version);
+  assert.notEqual(after.codexRuntime.fingerprint, before.codexRuntime.fingerprint);
+});
+
+
+test("CDX-22 follows symlink updates and serializes concurrent upgrade callers", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx22-link-"));
+  const executable = path.join(workspace, "codex");
+  const first = path.join(workspace, "codex-old");
+  const second = path.join(workspace, "codex-new");
+  for (const target of [first, second]) {
+    await writeFile(target, await readFile(fakeCodex));
+    await chmod(target, 0o755);
+  }
+  await symlink(first, executable);
+  const call = (...args) => invoke(workspace, "--codex", executable, "--broker", ...args);
+  t.after(() => call("stop"));
+  assert.equal(call("start", "--experimental-api").status, 0);
+  const before = JSON.parse(call("status").stdout);
+  await unlink(executable);
+  await symlink(second, executable);
+  const runs = [1, 2].map(() => invokeAsync(workspace, "--codex", executable, "--broker", "start"));
+  for (const run of runs) { const result = await run.done; assert.equal(result.status, 0, result.stderr); }
+  const after = JSON.parse(call("status").stdout);
+  assert.notEqual(after.instanceId, before.instanceId);
+  assert.equal(after.codexRuntime.executable, await realpath(second));
+  assert.equal(after.experimentalApi, true);
+  const trace = await readTrace(workspace);
+  assert.equal(trace.filter((entry) => entry.method === "initialize").length, 2, "one original and one replacement app-server");
+});
+
+test("CDX-22 failed version probes preserve the running broker and do not submit prompts", async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), "cdx22-probe-"));
+  const versionFile = path.join(workspace, "version");
+  const executable = path.join(workspace, "codex.mjs");
+  await writeFile(executable, await readFile(fakeCodex));
+  await chmod(executable, 0o755);
+  const environment = { FAKE_CODEX_VERSION_FILE: versionFile };
+  const call = (...args) => invokeWithEnv(workspace, environment, "--codex", executable, "--broker", ...args);
+  t.after(() => call("stop"));
+  await writeFile(versionFile, "codex-cli 0.171.0");
+  assert.equal(call("start").status, 0);
+  const before = JSON.parse(call("status").stdout);
+  await unlink(versionFile);
+  await writeFile(executable, (await readFile(executable, "utf8")) + "\n// updated runtime\n");
+  const result = call("must not submit on probe failure");
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /Codex version check failed/);
+  assert.equal(JSON.parse(call("status").stdout).instanceId, before.instanceId);
+  assert.equal((await readTrace(workspace)).filter((entry) => entry.method === "turn/start").length, 0);
 });

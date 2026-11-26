@@ -1,5 +1,91 @@
 # Changelog
 
+## 1.2.1
+
+- Stream ordinary assistant progress messages to stdout in agentic mode. Write
+  the validated final agentic result as one JSON line to stderr and preserve
+  its exit code. Raw `--json` protocol events remain on stdout.
+- Keep terminal progress messages visible: pause spinner redraws while an
+  assistant message streams, separate messages with newlines, and disable the
+  spinner when either output stream is redirected, including through `tee`.
+- Synchronize automation and contract documentation with the stdout/stderr
+  behavior; update readiness examples to preserve live output and add approval
+  category and thread-scope examples. Correct stale documentation links.
+- Refresh the broker banner version assertion and make the clipboard reattach
+  fixture delay explicit so runtime probes cannot race its completion.
+- Correct the medium-verbosity regression test to require concise command,
+  file-change, and tool milestones while excluding detailed payloads.
+- Update output documentation and the agentic exit-code example; add terminal
+  regression coverage for direct and broker modes with and without `tee`.
+
+## 1.2.0
+
+- Auto-start a missing workspace broker for validated `hiai` and explicit
+  `--broker` prompts, and rejoin the saved conversation after stop/restart.
+  Serialize concurrent first-prompt startup; keep status, stop, thread
+  lookup/listing, and completion from starting brokers.
+
+- CDX-22: detect Codex runtime changes before broker prompts and explicit
+  starts; serialize an idle-only broker restart and rejoin the saved thread
+  without replaying prompts. Record executable/version/fingerprint in status
+  and metadata; preserve active turns and fail closed on version-probe errors.
+
+- Add command, file, permissions, and MCP approval policies through CLI,
+  environment, and JSON configuration. Preserve the global approval fallback
+  and interactive prompts; support explicit inheritance reset, source
+  reporting, audit categories, completion, and older-broker detection.
+
+## 1.1.7
+
+- Apply approval policies to MCP elicitations (including browser consent),
+  permission grants, and legacy approvals using the correct response schemas.
+  Add interactive JSON form input, preserve actual methods in broker JSON
+  output, and report when an existing broker needs restarting.
+
+## 1.1.6
+
+- Treat repository `threadParams` defaults as creation-only. They now apply to
+  the next new thread (including `model_reasoning_effort`) and are ignored for
+  saved-thread follow-ups; explicit raw thread parameters remain guarded by
+  `--new`.
+
+## 1.1.5
+
+- Make `verbosity: "medium"` useful for repository defaults: render concise
+  command, file-change, and tool milestones alongside reasoning and plans.
+  Keep command output, diffs, and tool payloads at `high`; approval decisions
+  continue to be reported whenever they are handled.
+
+## 1.1.4
+
+- Animate the terminal progress spinner while a Codex turn is quiet. The
+  indicator now remains visibly alive in VS Code and other interactive
+  terminals without misrepresenting timer redraws as model progress.
+
+## 1.1.3
+
+- Add `--threads-scope all|workspace|session` to broker thread listings. Keep
+  `all` as the backward-compatible default; `workspace` includes threads whose
+  working directory is the broker workspace or a child directory, while
+  `session` includes only threads created or used by the current broker process.
+
+## 1.1.2
+
+- Prevent macOS Bash 3.2 completion callbacks with an absent `COMP_CWORD` from
+  indexing `COMP_WORDS`. `hiai --thread-switch <Tab>` now returns quietly when
+  Bash supplies that incomplete context instead of printing repeated
+  `bad array subscript` errors.
+- Correct `hiai` broker-action examples and recovery guidance: because `hiai`
+  already selects broker mode, use `hiai start`, `hiai stop`, or `hiai threads`
+  rather than adding a second `--broker` flag.
+
+## 1.1.1
+
+- Recognize the upstream response that a selected model requires a newer Codex
+  CLI and append an actionable recovery command: update Codex, stop the stale
+  `hiai` broker, and rerun. This prevents a GPT-6 Astra compatibility failure
+  from being mistaken for a bad model selection or broken thread.
+
 ## 1.1.0
 
 - Make thread targeting deterministic and script-safe across broker and socket

@@ -20,6 +20,12 @@ codex-cli --broker --new --timeout 120 \
 printf '\nThreads (tab-separated):\n'
 codex-cli --broker threads
 
+printf '\nThreads in this workspace (including child directories):\n'
+codex-cli --broker threads --threads-scope workspace
+
+printf '\nThreads created or used by this broker process:\n'
+codex-cli --broker threads --threads-scope session
+
 printf '\nThreads (one JSON object per line):\n'
 codex-cli --broker threads --json
 

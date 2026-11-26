@@ -2,6 +2,11 @@
 import { createInterface } from "node:readline";
 import { appendFileSync, readFileSync } from "node:fs";
 
+if (process.argv.includes("--version")) {
+  console.log(process.env.FAKE_CODEX_VERSION_FILE ? readFileSync(process.env.FAKE_CODEX_VERSION_FILE, "utf8").trim() : "codex-cli 0.171.0-test");
+  process.exit(0);
+}
+
 const threads = new Map();
 const approvals = new Map();
 const NOT_LOADED_THREAD_ID = "01900000-0000-7000-8000-000000000001";
@@ -45,6 +50,13 @@ function complete(thread, turn, prompt, decision) {
   if (agenticText !== undefined) {
     const item = { id: `item-${turn.id}`, type: "agentMessage", text: agenticText };
     turn.items = [item];
+    if (prompt.includes("plain commentary")) {
+      const commentary = { id: `commentary-${turn.id}`, type: "agentMessage", text: "I am checking the tests." };
+      turn.items.unshift(commentary);
+      send({ method: "item/agentMessage/delta", params: { threadId: thread.id, turnId: turn.id, itemId: commentary.id, delta: "I am checking" } });
+      send({ method: "item/agentMessage/delta", params: { threadId: thread.id, turnId: turn.id, itemId: commentary.id, delta: " the tests." } });
+      send({ method: "item/completed", params: { threadId: thread.id, turnId: turn.id, item: commentary } });
+    }
     turn.status = "completed";
     send({ method: "item/agentMessage/delta", params: { threadId: thread.id, turnId: turn.id, itemId: item.id, delta: agenticText } });
     send({ method: "turn/completed", params: { threadId: thread.id, turn: { ...turn } } });
@@ -212,6 +224,18 @@ input.on("line", (line) => {
       send({ method: "thread/status/changed", params: { threadId: thread.id, status: thread.status } });
       send({ method: "turn/completed", params: { threadId: thread.id, turn: { ...turn } } });
     }, 5);
+    if (prompt.includes("outdated model")) return setTimeout(() => {
+      const error = {
+        message: "The 'gpt-6-astra' model requires a newer version of Codex. Please upgrade to the latest app or CLI and try again.",
+        codexErrorInfo: { invalidRequestError: { httpStatusCode: 400 } },
+      };
+      send({ method: "error", params: { threadId: thread.id, turnId: turn.id, error, willRetry: false } });
+      turn.status = "completed";
+      turn.items = [];
+      thread.status = { type: "systemError" };
+      send({ method: "thread/status/changed", params: { threadId: thread.id, status: thread.status } });
+      send({ method: "turn/completed", params: { threadId: thread.id, turn: { ...turn } } });
+    }, 5);
     if (prompt.includes("retrying error")) {
       send({ method: "error", params: {
         threadId: thread.id,
@@ -283,7 +307,29 @@ input.on("line", (line) => {
       turn.transientInterruptedReads = 1;
       return setTimeout(() => complete(thread, turn, prompt), 700);
     }
-    if (prompt.includes("unknown request")) {
+    if (prompt.startsWith("approval case:")) {
+      const label = prompt.slice("approval case:".length);
+      const params = { threadId: thread.id, turnId: turn.id, command: "test approval" };
+      let method = "item/commandExecution/requestApproval";
+      if (label === "file") method = "item/fileChange/requestApproval";
+      if (label === "permissions") { method = "item/permissions/requestApproval"; params.permissions = { network: { enabled: true }, fileSystem: { write: ["/tmp/approval-test"] } }; }
+      if (label.startsWith("legacy")) { method = label === "legacy-exec" ? "execCommandApproval" : "applyPatchApproval"; params.conversationId = thread.id; delete params.threadId; delete params.turnId; }
+      if (label.startsWith("elicitation")) {
+        method = label === "elicitation-raw" ? "elicitation/create" : "mcpServer/elicitation/request";
+        Object.assign(params, { serverName: "browser", mode: "form", message: "Allow browser access?", requestedSchema: { type: "object", properties: {} } });
+        if (label === "elicitation-boolean") params.requestedSchema = { type: "object", properties: { approved: { type: "boolean" } }, required: ["approved"] };
+        if (label === "elicitation-enum") params.requestedSchema = { type: "object", properties: { decision: { type: "string", enum: ["decline", "accept"] } }, required: ["decision"] };
+        if (label === "elicitation-data") params.requestedSchema = { type: "object", properties: { name: { type: "string" } }, required: ["name"] };
+        if (label === "elicitation-url") { params.mode = "url"; params.url = "https://example.com/consent"; delete params.requestedSchema; }
+        if (label === "elicitation-device") { params.mode = "openai/userVerification"; params.challenge = "test-challenge"; delete params.requestedSchema; }
+        if (label === "elicitation-null-turn") params.turnId = null;
+        if (label === "elicitation-wrong-thread") params.threadId = "other-thread";
+        if (label === "elicitation-wrong-turn") params.turnId = "other-turn";
+      }
+      const requestId = `matrix-${turn.id}`;
+      approvals.set(requestId, { kind: method.includes("elicitation") ? "elicitation" : undefined, thread, turn, prompt });
+      setTimeout(() => send({ id: requestId, method, params }), 5);
+    } else if (prompt.includes("unknown request")) {
       const requestId = `unknown-${turn.id}`;
       approvals.set(requestId, { thread, turn, prompt });
       setTimeout(() => send({ id: requestId, method: "item/unknown/requestPermission", params: { threadId: thread.id, turnId: turn.id, command: "unknown" } }), 5);
@@ -303,7 +349,7 @@ input.on("line", (line) => {
       const requestId = `input-${turn.id}`;
       approvals.set(requestId, { kind: "user-input", thread, turn, prompt });
       setTimeout(() => send({ id: requestId, method: "item/tool/requestUserInput", params: { threadId: thread.id, turnId: turn.id, itemId: `tool-${turn.id}`, questions: [{ id: "choice", header: "Choice", question: "Pick one", options: [{ label: "Alpha", description: "first" }, { label: "Beta", description: "second" }] }] } }), 5);
-    } else setTimeout(() => complete(thread, turn, prompt), prompt.includes("slow") ? 700 : 5);
+    } else setTimeout(() => complete(thread, turn, prompt), prompt.includes("slow") ? Number(process.env.FAKE_CODEX_SLOW_DELAY_MS ?? 700) : 5);
     return;
   }
   if (method === "turn/interrupt") {

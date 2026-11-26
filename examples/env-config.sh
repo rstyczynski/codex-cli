@@ -42,7 +42,8 @@ export CDXCLI_VERBOSITY=high
 export CDXCLI_TIMEOUT=900
 export CDXCLI_AGENTIC_ERROR_CODE=true
 export CDXCLI_PROMPT="$prompt"
-if summary=$(codex-cli); then
+# Stream assistant progress to stdout; the final result JSON goes to stderr.
+if codex-cli; then
   status=0
 else
   status=$?
@@ -59,11 +60,11 @@ echo Result
 echo ===========
 
 case "$status" in
-  0) printf 'machine ready: %s\n' "$summary" ;;
-  1) printf 'readiness unknown: %s\n' "$summary" >&2 ;;
-  2) printf 'Node.js unavailable: %s\n' "$summary" >&2 ;;
-  3) printf 'Codex unavailable or unauthenticated: %s\n' "$summary" >&2 ;;
-  *) printf 'agentic outcome %d: %s\n' "$status" "$summary" >&2 ;;
+  0) printf 'machine ready\n' ;;
+  1) printf 'readiness unknown\n' >&2 ;;
+  2) printf 'Node.js unavailable\n' >&2 ;;
+  3) printf 'Codex unavailable or unauthenticated\n' >&2 ;;
+  *) printf 'agentic outcome %d\n' "$status" >&2 ;;
 esac
 
 exit "$status"

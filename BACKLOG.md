@@ -27,6 +27,7 @@
   - [CDX-27 Native Codex Thread Labels](#cdx-27-native-codex-thread-labels)
   - [CDX-28 Deterministic Thread Selector Contract](#cdx-28-deterministic-thread-selector-contract)
   - [CDX-29 Safe Thread Completion](#cdx-29-safe-thread-completion)
+  - [CDX-30 Approval Category Policies](#cdx-30-approval-category-policies)
 - [Open](#open)
   - [CDX-6 Upstream Turn-Level Sandbox Enforcement](#cdx-6-upstream-turn-level-sandbox-enforcement)
   - [CDX-7 Install and Release Polish](#cdx-7-install-and-release-polish)
@@ -96,7 +97,7 @@ Delivered:
 - Provide Bash completion for flags, broker actions, file parameters, approval modes, verbosity, and models.
 - Forward `--thread-params`, `--turn-params`, and `--config-json` with CLI-managed field protection.
 - Guard sandbox parameters so turn-level sandbox overrides fail closed when app-server does not enforce them.
-- Document usage in `bin/README.md`.
+- Document usage in `README.md`.
 
 ### CDX-2 Pragmatic Test Coverage
 
@@ -396,6 +397,32 @@ Delivered:
   selection, broker-start side effects, duplicate labels, and ID-prefix
   preservation.
 
+### CDX-30 Approval Category Policies
+
+Status: implemented in v1.2.0.
+
+Allow callers to accept MCP/browser consent while declining command execution,
+file changes, or additional permission grants, using matching CLI and JSON
+configuration settings.
+
+Delivered:
+
+- Add `--approval-command`, `--approval-file`, `--approval-permissions`, and
+  `--approval-mcp`, with `approvalCommand`, `approvalFile`,
+  `approvalPermissions`, and `approvalMcp` JSON keys and matching environment
+  variables.
+- Support `inherit`, `decline`, `accept`, and `accept-for-session`; category
+  policies override the global `approval` fallback, and explicit `inherit`
+  resets a lower-layer override. Interactive prompting retains precedence.
+- Apply the same classification in direct, socket, and broker handlers;
+  map legacy requests to their command/file category.
+- Include source diagnostics, project-configuration warnings, Bash completion,
+  category/policy audit records, and an older-broker capability guard.
+- Verify category-specific decisions, configuration precedence, inheritance,
+  validation, output, and backward-compatible global fallback.
+
+Design: `model/CDX-30-approval-category-policies.md`.
+
 ## Open
 
 ### CDX-6 Upstream Turn-Level Sandbox Enforcement
@@ -433,7 +460,7 @@ Potential work:
 
 - Add a short troubleshooting section for authentication failures, broker restarts, stale threads, and sandbox expectations.
 - Add examples for attaching to known thread IDs and for safe read-only runs.
-- Keep `README.md`, `bin/README.md`, `BUGS.md`, and this backlog consistent after behavior changes.
+- Keep `README.md`, `BUGS.md`, and this backlog consistent after behavior changes.
 
 ### CDX-16 Transport-Wide Interactive Approval Coverage
 
@@ -483,14 +510,27 @@ becoming ambiguous broker failures.
 
 Remaining work:
 
-- Capture `codex --version` when starting a broker and retain it in broker
-  metadata; restart rather than reuse a broker after the binary changes.
 - Define and test a supported upstream-version policy, with a clear warning
   for untested versions rather than an unsupported claim of compatibility.
 - Continue capability/config-requirement negotiation before optional behavior,
   and add coverage for unavailable or changed capabilities.
 - Classify known fatal child diagnostics during startup and return a stable
   error code and remediation, while retaining the stderr tail for diagnosis.
+
+Progress in v1.1.1: terminal model-gate errors now identify an outdated Codex
+CLI and provide the update-and-broker-restart recovery command. This is a
+reactive mitigation, not yet the requested startup compatibility guard.
+
+Progress: broker metadata and status now retain the resolved Codex executable,
+version, and binary fingerprint. Prompt submission and explicit broker start
+detect changes, serialize an idle-only restart, and use existing thread-resume
+logic to rejoin the saved conversation without replay. Busy waits time out
+without interrupting or submitting a prompt; failed probes preserve the broker.
+Regression tests cover unchanged versions, in-place replacement, symlink
+updates, concurrent callers, busy deferral, model/reasoning forwarding, and
+failed probes. Legacy brokers require one manual restart to opt into this
+protocol capability. The supported-version policy and broader capability and
+startup-diagnostic work above remain open.
 
 ### CDX-23 Configured Prompt Extensions
 

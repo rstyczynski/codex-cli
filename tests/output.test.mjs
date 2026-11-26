@@ -51,6 +51,7 @@ test("agentic result contract is injected and strictly validated", () => {
   assert.match(prompt, /^Apply the fix and run tests\./);
   assert.match(prompt, /final assistant message must contain exactly one JSON object/);
   assert.match(prompt, /Never use code 13/);
+  assert.match(prompt, /Communicate interim progress normally in plain text/);
 
   assert.deepEqual(
     parseAgenticResult('{"goal_achieved":true,"agentic_exit_code":0,"summary":"done","reason":"tests pass","ignored":"field"}'),
@@ -139,13 +140,17 @@ test("thread-item formatting separates summaries from high-detail payloads", () 
     aggregatedOutput: "passed\n",
   };
   assert.equal(formatThreadItem(command, "low"), undefined);
-  assert.equal(formatThreadItem(command, "medium"), undefined);
+  assert.match(formatThreadItem(command, "medium"), /Command completed \(exit 0, 12 ms\): npm test/);
+  assert.doesNotMatch(formatThreadItem(command, "medium"), /cwd:|output:/);
   assert.match(formatThreadItem(command, "high"), /cwd: \/workspace/);
   assert.match(formatThreadItem(command, "high"), /output:\n  passed/);
 
   const reasoning = { id: "reasoning-1", type: "reasoning", summary: ["Summary"], content: ["Detail"] };
   assert.doesNotMatch(formatThreadItem(reasoning, "medium"), /Detail/);
   assert.match(formatThreadItem(reasoning, "high"), /Detail/);
+  assert.match(formatThreadItem({ id: "command-1", type: "commandExecution", command: "npm test" }, "medium", "started"), /Command started: npm test/);
+  assert.match(formatThreadItem({ id: "file-1", type: "fileChange", changes: [{ kind: "update", path: "README.md" }] }, "medium"), /File change completed: update: README\.md/);
+  assert.match(formatThreadItem({ id: "tool-1", type: "mcpToolCall", server: "docs", tool: "lookup" }, "medium"), /MCP tool completed: docs\.lookup/);
 });
 
 test("rich rendering marks item types and separates type changes", () => {
@@ -169,12 +174,13 @@ test("rich rendering marks item types and separates type changes", () => {
   );
 });
 
-test("agentic interim updates render only a user-facing summary", () => {
+test("agentic contracts remain hidden until final validation", () => {
+  const output = [];
   const diagnostics = [];
   const renderer = createHumanRenderer(
     { json: false, interim: true, agenticErrorCode: true, verbosity: "low" },
     undefined,
-    { write() {} },
+    { write: (chunk) => output.push(chunk) },
     { write: (chunk) => diagnostics.push(chunk) },
   );
   const update = JSON.stringify({
@@ -188,20 +194,25 @@ test("agentic interim updates render only a user-facing summary", () => {
   renderer.agentDelta("update-1", update.slice(42));
   renderer.item({ id: "update-1", type: "agentMessage", text: update }, "completed");
 
-  assert.deepEqual(diagnostics, ["codex-cli: Progress checkpoint 1 of 6 completed.\n"]);
+  renderer.finish();
+  assert.deepEqual(output, []);
+  assert.deepEqual(diagnostics, []);
   assert.doesNotMatch(diagnostics.join(""), /goal_achieved|agentic_exit_code|reason/);
 });
 
-test("progress spinner advances only when an event advances it and clears cleanly", () => {
+test("progress spinner animates while waiting and clears cleanly", async () => {
   const writes = [];
   const spinner = new ProgressSpinner(true, { write: (chunk) => writes.push(chunk) });
   spinner.start("Waiting for Codex");
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  const animatedWrites = writes.length;
   spinner.advance();
   spinner.stop();
   spinner.advance();
   spinner.stop();
   assert.match(writes[0], /Waiting for Codex/);
-  assert.equal(writes.length, 5);
+  assert.ok(animatedWrites >= 2, "spinner should redraw while no Codex event arrives");
+  assert.equal(writes.length, animatedWrites + 4);
   assert.equal(writes.at(-1), "\r\x1b[2K");
 
   const disabledWrites = [];
@@ -214,7 +225,7 @@ test("progress spinner advances only when an event advances it and clears cleanl
 test("welcome banner writes only to an interactive terminal and excludes machine-readable modes", () => {
   const writes = [];
   showWelcomeBanner({ json: false, agenticErrorCode: false }, { isTTY: true, write: (chunk) => writes.push(chunk) });
-  assert.deepEqual(writes, ["codex-cli v1.1.0 — ready\n"]);
+  assert.deepEqual(writes, ["codex-cli v1.2.1 — ready\n"]);
 
   for (const options of [{ json: true, agenticErrorCode: false }, { json: false, agenticErrorCode: true }]) {
     const suppressed = [];
@@ -224,5 +235,84 @@ test("welcome banner writes only to an interactive terminal and excludes machine
 
   const brokerStart = [];
   showWelcomeBanner({ json: true, agenticErrorCode: true }, { isTTY: false, write: (chunk) => brokerStart.push(chunk) }, true);
-  assert.deepEqual(brokerStart, ["codex-cli v1.1.0 — ready\n"]);
+  assert.deepEqual(brokerStart, ["codex-cli v1.2.1 — ready\n"]);
+});
+
+
+test("agentic plain messages stream immediately on stdout without duplicates", () => {
+  const output = [];
+  const diagnostics = [];
+  const renderer = createHumanRenderer(
+    { json: false, interim: true, agenticErrorCode: true, verbosity: "low" },
+    undefined,
+    { write: (chunk) => output.push(chunk) },
+    { write: (chunk) => diagnostics.push(chunk) },
+  );
+  renderer.agentDelta("plain", "  ");
+  renderer.agentDelta("plain", "I am checking");
+  assert.equal(output.join(""), "  I am checking", "must stream before completion");
+  renderer.agentDelta("plain", " the tests.");
+  renderer.item({ id: "plain", type: "agentMessage", text: "  I am checking the tests." });
+  renderer.item({ id: "replay", type: "agentMessage", text: "  I am checking the tests." });
+  renderer.item({ id: "fallback", type: "agentMessage", text: "Now verifying." });
+  renderer.item({ id: "fallback", type: "agentMessage", text: "Now verifying." });
+  renderer.agentDelta("last", "All checks passed.");
+  renderer.agentDelta("contract", '  {"goal_achieved":');
+  renderer.agentDelta("contract", 'true,"agentic_exit_code":0,"summary":"done","reason":"verified"}');
+  renderer.finish();
+  assert.equal(output.join(""), "  I am checking the tests.\nNow verifying.\nAll checks passed.\n");
+  assert.deepEqual(diagnostics, []);
+});
+
+test("machine and quiet modes suppress human commentary", () => {
+  for (const options of [
+    { json: true, interim: true, agenticErrorCode: true },
+    { json: false, interim: false, agenticErrorCode: true },
+  ]) {
+    const writes = [];
+    const sink = { write: (chunk) => writes.push(chunk) };
+    const renderer = createHumanRenderer(options, undefined, sink, sink);
+    renderer.agentDelta("plain", "Checking the tests.");
+    renderer.item({ id: "plain", type: "agentMessage", text: "Checking the tests." });
+    renderer.finish();
+    assert.deepEqual(writes, []);
+  }
+});
+
+
+test("spinner cannot erase live assistant text on a shared terminal line", async () => {
+  for (const agenticErrorCode of [false, true]) {
+    const output = [];
+    const diagnostics = [];
+    const spinner = new ProgressSpinner(true, { write: (chunk) => diagnostics.push(chunk) });
+    const renderer = createHumanRenderer(
+      { json: false, interim: true, agenticErrorCode, verbosity: "low" },
+      spinner,
+      { write: (chunk) => output.push(chunk) },
+      { write: (chunk) => diagnostics.push(chunk) },
+    );
+    try {
+      spinner.start();
+      renderer.agentDelta("first", "Checking");
+      const afterFirstChunk = diagnostics.length;
+      spinner.advance();
+      renderer.agentDelta("first", " the workspace.");
+      spinner.start();
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      assert.equal(diagnostics.length, afterFirstChunk, "event and timer redraws must stay paused mid-message");
+      assert.equal(output.join(""), "Checking the workspace.", "must stream immediately");
+      // Broker sends tool boundaries even when low verbosity hides the tool.
+      renderer.item({ id: "command", type: "commandExecution", command: "npm test" }, "started");
+      assert.equal(output.join(""), "Checking the workspace.\n");
+      spinner.advance();
+      assert.ok(diagnostics.length > afterFirstChunk, "spinner must resume on its own line");
+      renderer.agentDelta("second", "Running tests.");
+      renderer.item({ id: "second", type: "agentMessage", text: "Running tests." });
+      renderer.finish();
+      assert.equal(output.join(""), "Checking the workspace.\nRunning tests.\n");
+    } finally {
+      renderer.finish();
+      spinner.stop();
+    }
+  }
 });

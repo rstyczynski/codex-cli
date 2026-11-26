@@ -163,7 +163,7 @@ test("broker reattaches a clipboard turn only when the resolved action digest ma
   const workspace = await mkdtemp(path.join(os.tmpdir(), "codex cli clipboard reattach "));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   t.after(() => invokeBroker(workspace, ["--broker", "stop"]));
-  const env = clipboardEnvironment(workspace, { FAKE_CLIPBOARD_TEXT: "stable clipboard text" });
+  const env = clipboardEnvironment(workspace, { FAKE_CLIPBOARD_TEXT: "stable clipboard text", FAKE_CODEX_SLOW_DELAY_MS: "3000" });
 
   let result = invokeBroker(workspace, ["--broker", "start"], { env });
   assert.equal(result.status, 0, result.stderr);

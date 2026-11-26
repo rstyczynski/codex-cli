@@ -18,7 +18,7 @@ Add an explicit mode:
 codex-cli --agentic-error-code --prompt "..."
 ```
 
-When enabled, `codex-cli` appends a conservative final-response contract to the prompt and sets `turn/start.outputSchema` to constrain the final assistant message. The CLI suppresses normal assistant streaming, reads the last assistant message from the completed turn, and validates strict JSON:
+When enabled, `codex-cli` appends a conservative final-response contract to the prompt and sets `turn/start.outputSchema` to constrain the final assistant message. The CLI streams ordinary interim assistant messages, reads the last assistant message from the completed turn, and validates strict JSON:
 
 ```json
 {
@@ -75,7 +75,6 @@ System-level failures always take precedence over the agentic result. Avoid assi
 - `agentic_exit_code` is missing, non-integer, or outside `0-15`;
 - `agentic_exit_code` is `13`;
 - `agentic_exit_code` is `0` while `goal_achieved` is `false`;
-- `agentic_exit_code` is `1` while `goal_achieved` is `true`;
 - `summary` is missing or not a string;
 - `reason` is missing or not a string.
 
@@ -85,19 +84,19 @@ Contract validation failures use exit code `72`.
 
 Default mode:
 
-- stdout: `summary`;
-- stderr: diagnostics and validation errors;
+- stdout: ordinary assistant progress messages;
+- stderr: diagnostics and the validated final result as one JSON line, or a validation error;
 - process exit code: `0-15`, or system-level `16+`.
 
 With `--json`:
 
-- stdout: validated result object as JSON;
-- stderr: diagnostics and validation errors;
+- stdout: raw app-server JSONL events;
+- stderr: diagnostics and the validated final result as one JSON line, or a validation error;
 - process exit code: `0-15`, or system-level `16+`.
 
 Outside `--agentic-error-code`, current output and exit behavior should remain unchanged.
 
-Raw app-server JSONL events are intentionally suppressed when `--json` and `--agentic-error-code` are combined, leaving exactly one validated result object on stdout.
+Combining `--json` and `--agentic-error-code` preserves the raw JSONL stream on stdout and writes the separately validated result to stderr.
 
 ## Prompt Helper Text
 

@@ -69,6 +69,16 @@ Use public camelCase option names, rather than internal parser fields or shell s
 }
 ```
 
+Category settings `approvalCommand`, `approvalFile`, `approvalPermissions`,
+and `approvalMcp` accept `inherit`, `decline`, `accept`, or `accept-for-session`.
+They override the resolved global `approval`; explicit `inherit` resets a
+lower-layer category override. See [CDX-30](CDX-30-approval-category-policies.md).
+
+Configured `threadParams` defaults apply when creating the next thread and are
+ignored on saved-thread follow-ups. Explicit raw `--thread-params` and
+`--config-json` remain creation-only: use `--new`, or the first implicit broker
+prompt when no saved thread exists.
+
 Supported keys correspond to documented persistent options, including transport selection, model, timeout, approval policy, output behavior, state paths, and `threadParams` or `turnParams`. Values use the same validation rules as their command-line forms.
 
 Configuration files must not set invocation-only or recursive fields: `config`, `prompt`, `stdin`, `help`, Bash-completion generation, internal broker-serving flags, or raw positional arguments. A prompt remains visible at the call site or arrives through standard input.
@@ -89,7 +99,7 @@ Store risk classification as metadata beside the public option schema, with nest
 
 The initial `warn` catalog includes:
 
-- approval automation (`approval: "accept"` or `"accept-for-session"`);
+- approval automation (`approval` or a category policy set to `"accept"` or `"accept-for-session"`);
 - `threadParams.sandbox: "workspace-write"` or `"danger-full-access"`;
 - a non-default `codex` executable path;
 - a socket or broker socket path outside the workspace.
